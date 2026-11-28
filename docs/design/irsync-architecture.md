@@ -230,8 +230,9 @@ source-tree availability (e.g., a network mount went stale). The threshold is on
 irreversible operation.
 `before_rows` is what the diff was computed against: the rows rsync syncs
 (AD-32), with rows under a default-excluded name only as far as the backup
-holds them (AD-36). On a remote destination a moved or renamed entry counts as
-deleted, because rsync deletes it there (AD-37).
+holds them (AD-36). On a remote destination run with `--no-remote-helper` a
+moved or renamed entry counts as deleted, because rsync deletes it there
+(AD-37); with the helper it is replayed and counts nowhere (AD-39).
 
 ### 7. Cron-friendly: --yes preserves preview as stdout
 
@@ -743,7 +744,9 @@ that only the backup has and the last run did not record, which rsync deletes.
 That includes a file an earlier `--no-exclude` run copied and that has since
 left the source, since the runs in between rewrote the baseline without it
 (the note first said "no earlier run recorded"; corrected 2026-11-26). The
-original note stays for a remote destination (AD-37).
+original note stays for a remote destination run with `--no-remote-helper`
+(AD-37); with the helper a remote destination is checked like a local one and
+gets the same note (AD-39).
 
 ### 36. Under an excluded name, the backup is asked
 
@@ -874,8 +877,8 @@ on a Python older than 3.9.
   numbers, with no file name and no free text. `remote.call` checks each line
   against the grammar, reads at most 65 bytes of a line and no more items than
   it asked for, and stops at the first line that fails. The number after
-  `failed`, `xdev` and `root` has at most nine digits, so none can exceed what
-  an errno can be. An item is known by its position and an error by its
+  `failed`, `xdev` and `root` has at most nine digits, so each fits what
+  `os.strerror` takes. An item is known by its position and an error by its
   number, which irsync words itself. What the remote wrote to standard error
   is shown only on failure: its last line, cut to 200 bytes and escaped
   (AD-34). A broken or hostile remote can refuse a run or answer a look
@@ -973,11 +976,12 @@ written. The message names the reason, what the helper was needed for, and
 `--no-remote-helper`. With that flag the helper is never tried and the run is
 AD-37's in every respect.
 
-irsync takes "the helper cannot run" from two signs together: no whole line
-arrived on standard output, and ssh's exit status is not 255. A key whose
-forced command is `rsync --server` answers with rsync's four-byte greeting,
-which is no line, and status 2, and is refused this way (probed with rsync
-3.4.1 on 2026-11-28; `rrsync` itself was not run).
+Apart from a Python that answers with a version older than 3.9, irsync takes
+"the helper cannot run" from two signs together: no whole line arrived on
+standard output, and ssh's exit status is not 255. A key whose forced command
+is `rsync --server` answers with rsync's four-byte greeting, which is no line,
+and status 2, and is refused this way (probed with rsync 3.4.1 on 2026-11-28;
+`rrsync` itself was not run).
 
 Two other failures are refused without offering the flag, since rsync fails
 there as well: ssh exiting with 255, its own failure status, before a whole
