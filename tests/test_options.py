@@ -186,6 +186,26 @@ class TestResolveEndpoints:
         with pytest.raises(ValueError, match="must not begin with '-'"):
             resolve_endpoints(*args, basic_options)
 
+    @pytest.mark.parametrize("side", ["source", "destination"])
+    @pytest.mark.parametrize(
+        "hostile", ["[-oProxyCommand=reboot]:/x", "rsync://-oProxyCommand=reboot/mod"]
+    )
+    def test_a_dash_host_in_brackets_or_an_rsync_url_is_rejected(
+        self, basic_options, tmp_path, side, hostile
+    ):
+        # Behavior: a host that rsync finds past the first colon (it strips
+        # the brackets, and reads rsync:// as a URL) is refused like any
+        # other host beginning with "-", on either side.
+        # Bug caught: a check that reads only what precedes the first colon
+        # ("[-oProxyCommand=reboot]", "rsync") lets both through, and rsync
+        # 3.4.1 hands ssh "-oProxyCommand=reboot" for each (seen 2026-11-28).
+        args = (
+            (hostile, str(tmp_path)) if side == "source" else (str(tmp_path), hostile)
+        )
+
+        with pytest.raises(ValueError, match="must not begin with '-'"):
+            resolve_endpoints(*args, basic_options)
+
     def test_source_inside_dest_rejected(self, basic_options, tmp_path):
         outer = tmp_path / "outer"
         outer.mkdir()
