@@ -10,7 +10,7 @@
     {
       "id": 2,
       "subject": "Task 2: The helper carries out renames",
-      "status": "pending",
+      "status": "completed",
       "description": "**Goal:** Add `irsync.dest_helper.run_steps`, which carries out an ordered list of renames below a root, replaces nothing, never follows a symlinked directory even one put in place after it was examined, and refuses before the first rename when a path is on another filesystem.\n\n**Files:**\n- Modify: `src/irsync/dest_helper.py`\n- Modify: `tests/test_dest_helper.py`\n\n**Acceptance Criteria:**\n- [ ] `run_steps(root, checks, steps)` yields one of `moved`, `missing`, `exists`, `symlink` per step, the first that applies in the order symlink, missing, exists\n- [ ] nothing is overwritten: with `renameat2(RENAME_NOREPLACE)` a file created at the new name at the last moment survives, and with the fallback forced an existing name is left alone\n- [ ] a symlink put in place of the new parent after it was opened, or where a parent is being created, is not followed\n- [ ] a path in `checks` that is on another filesystem raises `CrossDevice` with its position before any rename; a symlink counts as where it lies; nothing behind a symlinked directory is checked\n- [ ] one bad path among the steps or the checks raises `BadRequest` with nothing renamed; a failing step raises `Failed` at its position with the earlier renames kept\n- [ ] `pixi run test -q tests/test_dest_helper.py` ends with `81 passed`\n- [ ] `pixi run test -q` ends with `600 passed, 1 skipped`\n\n**Verify:** `pixi run test -q tests/test_dest_helper.py` \u2192 `81 passed`\n\nThe steps, with every code block and diff, are in `docs/superpowers/plans/2026-11-28-replay-over-ssh.md` under \"Task 2: The helper carries out renames\". Read the plan's Global Constraints first.\n\n```json:metadata\n{\"files\": [\"src/irsync/dest_helper.py\", \"tests/test_dest_helper.py\"], \"verifyCommand\": \"`pixi run test -q tests/test_dest_helper.py` \\u2192 `81 passed`\", \"acceptanceCriteria\": [\"`run_steps(root, checks, steps)` yields one of `moved`, `missing`, `exists`, `symlink` per step, the first that applies in the order symlink, missing, exists\", \"nothing is overwritten: with `renameat2(RENAME_NOREPLACE)` a file created at the new name at the last moment survives, and with the fallback forced an existing name is left alone\", \"a symlink put in place of the new parent after it was opened, or where a parent is being created, is not followed\", \"a path in `checks` that is on another filesystem raises `CrossDevice` with its position before any rename; a symlink counts as where it lies; nothing behind a symlinked directory is checked\", \"one bad path among the steps or the checks raises `BadRequest` with nothing renamed; a failing step raises `Failed` at its position with the earlier renames kept\", \"`pixi run test -q tests/test_dest_helper.py` ends with `81 passed`\", \"`pixi run test -q` ends with `600 passed, 1 skipped`\"], \"modelTier\": \"standard\"}\n```",
       "blockedBy": [
         1
@@ -89,5 +89,5 @@
       ]
     }
   ],
-  "lastUpdated": "2026-11-28T19:18:53Z"
+  "lastUpdated": "2026-11-28T19:33:42Z"
 }
