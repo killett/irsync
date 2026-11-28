@@ -4,7 +4,7 @@
     {
       "id": 1,
       "subject": "Task 1: The helper looks at a backup",
-      "status": "pending",
+      "status": "completed",
       "description": "**Goal:** Add `irsync.dest_helper.look`, which reports what a backup root holds at given paths without ever following a symlinked directory, as a standard-library-only file that runs on Python 3.9.\n\n**Files:**\n- Create: `src/irsync/dest_helper.py`\n- Create: `tests/test_dest_helper.py`\n- Modify: `pyproject.toml`\n\n**Acceptance Criteria:**\n- [ ] `look(root, paths)` yields one answer per path in the order asked: `(type, size, mtime_ns)` from `lstat`, or None when the path is absent\n- [ ] a path behind a symlinked directory below the root is absent at any depth, while a symlink on the way to the root is followed\n- [ ] a path that is empty, absolute, or has an empty, `.` or `..` component raises `BadRequest` before anything is opened\n- [ ] no paths means no filesystem access; a missing folder is tried once however many paths lie below it; three descriptors at most are held and none is left open\n- [ ] `pixi run test -q tests/test_dest_helper.py` ends with `29 passed`\n- [ ] `pixi run test -q` ends with `548 passed, 1 skipped`\n\n**Verify:** `pixi run test -q tests/test_dest_helper.py` \u2192 `29 passed`\n\nThe steps, with every code block and diff, are in `docs/superpowers/plans/2026-11-28-replay-over-ssh.md` under \"Task 1: The helper looks at a backup\". Read the plan's Global Constraints first.\n\n```json:metadata\n{\"files\": [\"src/irsync/dest_helper.py\", \"tests/test_dest_helper.py\", \"pyproject.toml\"], \"verifyCommand\": \"`pixi run test -q tests/test_dest_helper.py` \\u2192 `29 passed`\", \"acceptanceCriteria\": [\"`look(root, paths)` yields one answer per path in the order asked: `(type, size, mtime_ns)` from `lstat`, or None when the path is absent\", \"a path behind a symlinked directory below the root is absent at any depth, while a symlink on the way to the root is followed\", \"a path that is empty, absolute, or has an empty, `.` or `..` component raises `BadRequest` before anything is opened\", \"no paths means no filesystem access; a missing folder is tried once however many paths lie below it; three descriptors at most are held and none is left open\", \"`pixi run test -q tests/test_dest_helper.py` ends with `29 passed`\", \"`pixi run test -q` ends with `548 passed, 1 skipped`\"], \"modelTier\": \"standard\"}\n```"
     },
     {
@@ -89,5 +89,5 @@
       ]
     }
   ],
-  "lastUpdated": "2026-11-28"
+  "lastUpdated": "2026-11-28T19:18:53Z"
 }
