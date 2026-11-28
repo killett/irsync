@@ -569,17 +569,36 @@ def test_help_renders_on_an_ascii_only_stdout():
     assert _build_parser().format_help().isascii()
 
 
-def test_help_says_the_replay_needs_a_local_destination():
-    # Behavior: the description says where moves are replayed and what
-    # happens to a moved file where they are not.
-    # Bug caught: the help promised the replay for every destination, but
-    # a remote one never gets it: a renamed file is deleted there and sent
-    # again (2026-11-25 design, case 5).
+def test_help_says_what_the_replay_needs_on_a_remote_destination():
+    # Behavior: the description says how moves are replayed on a remote
+    # destination and what that needs there, and no longer says that a
+    # remote destination gets no replay.
+    # Bug caught: help that still sends the user to a local destination for
+    # a feature that now works over ssh, or that promises it with no word
+    # about the Python it needs on the remote.
     from irsync.cli import _build_parser
 
     description = " ".join(str(_build_parser().description).split())
     assert (
-        "The replay needs a local destination: a remote destination "
-        "(host:/path) cannot be renamed on yet, so a moved file is deleted "
-        "there and sent again."
+        "On a remote destination (host:/path) the replay runs a small helper "
+        "over ssh, which needs Python 3.9 or later there."
     ) in description
+    assert "needs a local destination" not in description
+
+
+def test_no_remote_helper_is_a_flag_that_is_off_by_default():
+    # Behavior: --no-remote-helper parses to no_remote_helper, False unless
+    # given, and its help says what the run then does and when to use it.
+    # Bug caught: a flag the orchestrator reads under another name raises
+    # AttributeError on every run to a remote destination.
+    from irsync.cli import _build_parser
+
+    parser = _build_parser()
+    assert parser.parse_args(["src", "h:/dst"]).no_remote_helper is False
+    assert parser.parse_args(["src", "h:/dst", "--no-remote-helper"]).no_remote_helper
+    assert (
+        "For a remote destination, run nothing there but rsync: a moved entry "
+        "is deleted on the backup and sent again, and the lists leave out the "
+        "default-excluded names. For a remote without Python 3.9 or whose ssh "
+        "key allows only rsync."
+    ) in " ".join(parser.format_help().split())

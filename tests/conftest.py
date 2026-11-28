@@ -93,6 +93,7 @@ def cli_args(**overrides: object) -> argparse.Namespace:
     defaults: dict[str, object] = dict(
         ssh_port=None,
         ssh_key=None,
+        no_remote_helper=False,
         no_exclude=False,
         yes=True,
         force=False,
@@ -277,17 +278,16 @@ def ssh_calls(remote_host, tmp_path, monkeypatch):
     """Return a function that lists what the stand-in ssh has been asked to run.
 
     Each call is ``"helper"`` (irsync's remote command) or ``"rsync"``, in
-    order. The probe ``remote_host`` makes is not counted.
+    order; with ``raw=True`` each is the stand-in's whole argument list as
+    one string. The probe ``remote_host`` makes is not counted.
     """
     log = tmp_path / "ssh-calls.log"
     monkeypatch.setenv("IRSYNC_TEST_SSH_LOG", str(log))
 
-    def calls() -> list[str]:
-        if not log.exists():
-            return []
-        return [
-            "helper" if "python3 -I -c" in line else "rsync"
-            for line in log.read_text().splitlines()
-        ]
+    def calls(raw: bool = False) -> list[str]:
+        lines = log.read_text().splitlines() if log.exists() else []
+        if raw:
+            return lines
+        return ["helper" if "python3 -I -c" in line else "rsync" for line in lines]
 
     return calls

@@ -25,10 +25,9 @@ def _build_parser() -> argparse.ArgumentParser:
             "rsync. Before each backup, irsync compares an inode snapshot of the source tree "
             "against the previous snapshot to detect moves/renames; those moves are replayed "
             "atomically on the backup tree before rsync runs, so renamed multi-GB files are "
-            "not retransferred. The replay needs a local destination: a remote destination "
-            "(host:/path) cannot be renamed on yet, so a moved file is deleted there and sent "
-            "again. If nothing changed since the last backup, the backup drive is never "
-            "accessed."
+            "not retransferred. On a remote destination (host:/path) the replay runs a small "
+            "helper over ssh, which needs Python 3.9 or later there. If nothing changed since "
+            "the last backup, the backup drive is never accessed."
         ),
     )
     parser.add_argument(
@@ -65,6 +64,16 @@ def _build_parser() -> argparse.ArgumentParser:
         type=str,
         metavar="PATH",
         help="SSH identity file for remote endpoints.",
+    )
+    parser.add_argument(
+        "--no-remote-helper",
+        action="store_true",
+        help=(
+            "For a remote destination, run nothing there but rsync: a moved "
+            "entry is deleted on the backup and sent again, and the lists "
+            "leave out the default-excluded names. For a remote without "
+            "Python 3.9 or whose ssh key allows only rsync."
+        ),
     )
     parser.add_argument(
         "--config",

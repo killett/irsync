@@ -14,7 +14,12 @@ from collections.abc import Iterator, Sequence
 from pathlib import Path
 
 from irsync.baseline import checked_rows, holds, moved_out_candidates, split_hints
-from irsync.destination import Destination, DestinationUnreadable, LocalDestination
+from irsync.destination import (
+    Destination,
+    DestinationUnreadable,
+    LocalDestination,
+    RemoteDestination,
+)
 from irsync.diff import Changes, compute_changes
 from irsync.display import display_name
 from irsync.options import Endpoints, Options, resolve_endpoints, resolve_source
@@ -33,6 +38,7 @@ from irsync.preflight import (
     split_top_level,
     top_level_names,
 )
+from irsync.remote import HelperUnavailable, RemoteFailure, Unreachable
 from irsync.replay import CrossDeviceMoveError
 from irsync.rsync_runner import (
     build_rsync_command,
@@ -166,6 +172,59 @@ _REMOTE_RENAME_COUNTS = (
     "deletes it there and sends it again."
 )
 """Added to the >50% refusal when a remote destination turned moves into deletions."""
+
+
+def _refuse_not_ready(e: RemoteFailure, need: str) -> int:
+    """Log why a remote destination cannot be used, and return the exit code.
+
+    For a failure before the preview: nothing has been written anywhere.
+    Only a helper that cannot run is offered ``--no-remote-helper``; a
+    remote that cannot be reached, or that answers with something else,
+    stops rsync as well.
+
+    Args:
+        e: What went wrong.
+        need: What this run needs the helper for, to complete "This run
+            needs it to ...".
+
+    Returns:
+        :data:`EXIT_REFUSED`.
+    """
+    host = display_name(e.host)
+    if isinstance(e, HelperUnavailable):
+        logging.error(
+            "Refusing: irsync's helper cannot run on %s (%s). This run needs it "
+            "to %s; nothing has been written. Pass --no-remote-helper to run "
+            "without it: rsync then deletes moved entries on the backup and "
+            "sends them again.",
+            host,
+            e.reason,
+            need,
+        )
+    elif isinstance(e, Unreachable):
+        logging.error(
+            "Refusing: cannot reach %s over ssh (%s); nothing has been written.",
+            host,
+            e.reason,
+        )
+    else:
+        logging.error(
+            "Refusing: %s did not answer as irsync's helper does (%s). A remote "
+            "shell that prints text at login does this, and it stops rsync as "
+            "well; nothing has been written.",
+            host,
+            e.reason,
+        )
+    return EXIT_REFUSED
+
+
+def _why_unfinished(e: RemoteFailure) -> str:
+    """Say what stopped a replay on a remote destination, for the refusal."""
+    if isinstance(e, HelperUnavailable):
+        return f"irsync's helper could not run there: {e.reason}"
+    if isinstance(e, Unreachable):
+        return f"ssh could not reach it or lost the connection: {e.reason}"
+    return f"it did not answer as irsync's helper does: {e.reason}"
 
 
 def _moves_text(dir_moves: int, file_moves: int) -> str:
@@ -501,25 +560,29 @@ def _plan_changes(
       the backup holds that file, which makes it a file move;
     - a ``--no-exclude`` run syncs those names, so it asks about every such
       row and diffs against what the backup holds;
-    - a remote destination can be neither examined nor renamed on (AD-37):
-      the lists leave those names to rsync and claim no moves, so an entry
-      whose path changed is listed as deleted and created.
+    - a remote destination that runs without the helper
+      (``--no-remote-helper``) can be neither examined nor renamed on
+      (AD-37): the lists leave those names to rsync and claim no moves, so
+      an entry whose path changed is listed as deleted and created.
 
     Args:
         before_rows: The baseline's rows.
         fresh_rows: The source's fresh snapshot rows.
         exclude_dirs: The default exclude patterns.
         no_exclude: Whether rsync syncs the excluded names in this run.
-        destination: Where to look, or None for a remote destination.
+        destination: Where to look, or None for a remote destination that
+            runs without the helper.
 
     Returns:
         ``(changes, before, unreplayed)``: the diff; the baseline rows it
         was computed against, which the >50% guard counts deletions
-        against; and how many directory and file moves a remote destination
-        cannot replay (``(0, 0)`` for a local one).
+        against; and how many directory and file moves cannot be replayed
+        (``(0, 0)`` whenever there is a destination to replay on).
 
     Raises:
         DestinationUnreadable: If the destination cannot be examined.
+        RemoteFailure: If a remote destination cannot run the helper,
+            cannot be reached, or does not answer as the helper does.
     """
     skipped = exclude_matcher([] if no_exclude else exclude_dirs)
     unvouched = exclude_matcher(exclude_dirs)
@@ -922,18 +985,28 @@ def _run_backup_for_endpoints(
     # copied these, so the backup can lack them however unchanged the source
     # is, and rsync syncs them without the diff showing it.
     unexcluded = options.exclude_dirs if args.no_exclude else []
-    # Where the backup can be examined and renamed on; None for a remote one.
-    destination: Destination | None = (
-        LocalDestination(dest_root) if dest_root is not None else None
-    )
+    # Where the backup can be examined and renamed on. A remote one runs
+    # irsync's helper over ssh; with --no-remote-helper there is none, and
+    # the run says what rsync then does (AD-37). Nothing is contacted here:
+    # a destination starts ssh only when it is asked or told something.
+    destination: Destination | None
+    if dest_root is not None:
+        destination = LocalDestination(dest_root)
+    elif args.no_remote_helper:
+        destination = None
+    else:
+        destination = RemoteDestination(
+            os.fspath(endpoints.dest), ssh_port=args.ssh_port, ssh_key=args.ssh_key
+        )
     unreplayed = (0, 0)
     if have_before:
         # Diff only what rsync transfers. A move into an excluded directory,
         # such as a file sent to the desktop trash, is then a deletion from
         # the backup instead of a move replayed where --delete-before never
-        # reaches it. Under an excluded name a local backup is asked what it
-        # holds (AD-36); a remote one can be neither asked nor renamed on,
-        # so the lists leave those names out and claim no moves (AD-37).
+        # reaches it. Under an excluded name the backup is asked what it
+        # holds (AD-36); a remote one without the helper can be neither
+        # asked nor renamed on, so the lists leave those names out and claim
+        # no moves (AD-37).
         # before_rows becomes the rows the diff was computed against, so the
         # >50% guard below counts deletions against the same tree.
         try:
@@ -953,6 +1026,23 @@ def _run_backup_for_endpoints(
                 e.reason,
             )
             return EXIT_REFUSED
+        except RemoteFailure as e:
+            return _refuse_not_ready(
+                e,
+                "check what the backup holds under " + ", ".join(options.exclude_dirs),
+            )
+        # A move is listed only where it can be replayed: before the preview
+        # claims one, make sure the destination can rename. A look in this
+        # run has already proved it; otherwise a remote one is asked now.
+        if destination is not None and (changes.dir_moves or changes.file_moves):
+            try:
+                destination.ready()
+            except RemoteFailure as e:
+                return _refuse_not_ready(
+                    e,
+                    "replay "
+                    + _moves_text(len(changes.dir_moves), len(changes.file_moves)),
+                )
         if any(unreplayed):
             logging.warning(
                 "The destination is remote, so %s cannot be replayed there: "
@@ -1116,7 +1206,8 @@ def _run_backup_for_endpoints(
     if dest_root is not None:
         _cleanup_orphan_tempfiles(dest_root)
 
-    # Apply moves on dest tree first (only if we have a local dest and a diff).
+    # Apply moves on the dest tree first (only with a diff, and a destination
+    # that can rename).
     if changes is not None and destination is not None:
         try:
             result = destination.replay(
@@ -1134,6 +1225,18 @@ def _run_backup_for_endpoints(
                 "filesystem, or pass --no-snapshot to skip the rename "
                 "optimization.",
                 e,
+            )
+            return EXIT_REFUSED
+        except RemoteFailure as e:
+            # The same reasoning: rsync has not run, so nothing was deleted,
+            # and the baseline stays, so the next run plans the same moves
+            # and skips the ones already made.
+            logging.error(
+                "Refusing to continue: the replay on %s did not finish (%s). "
+                "Renames already made stay, and the next run skips them; rsync "
+                "has not run and the snapshot is unchanged.",
+                display_name(e.host),
+                _why_unfinished(e),
             )
             return EXIT_REFUSED
         logging.info(
