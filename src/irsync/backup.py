@@ -227,6 +227,25 @@ def _why_unfinished(e: RemoteFailure) -> str:
     return f"it did not answer as irsync's helper does: {e.reason}"
 
 
+def _failed_at(e: OSError, dest_str: str) -> str:
+    """Name where a replay failed, for the refusal, escaped.
+
+    Args:
+        e: The error of the failed step: it names the step's old path, and
+            its new one in ``filename2``, or the root alone.
+        dest_str: The destination, named when the error carries no path.
+
+    Returns:
+        ``OLD -> NEW``, the one path the error names, or the destination.
+    """
+    if e.filename is None:
+        return display_name(dest_str)
+    shown = display_name(os.fsdecode(e.filename))
+    if e.filename2 is not None:
+        shown += " -> " + display_name(os.fsdecode(e.filename2))
+    return shown
+
+
 def _moves_text(dir_moves: int, file_moves: int) -> str:
     """Name a number of directory and file moves, leaving out a count of zero.
 
@@ -1237,6 +1256,19 @@ def _run_backup_for_endpoints(
                 "has not run and the snapshot is unchanged.",
                 display_name(e.host),
                 _why_unfinished(e),
+            )
+            return EXIT_REFUSED
+        except OSError as e:
+            # A step failed (a local rename, or a remote's "failed N"). Its
+            # own refusal, for a local destination and a remote one alike:
+            # the outer handlers read FileNotFoundError and
+            # NotADirectoryError as a missing drive, which this is not.
+            logging.error(
+                "Refusing to continue: the replay failed at %s (%s). Renames "
+                "already made stay, and the next run skips them; rsync has not "
+                "run and the snapshot is unchanged.",
+                _failed_at(e, dest_str),
+                e.strerror,
             )
             return EXIT_REFUSED
         logging.info(

@@ -126,15 +126,20 @@ def tally(plan: ReplayPlan, outcomes: Sequence[str], where: str) -> ReplayResult
     return ReplayResult(dirs_moved=dirs_moved, files_moved=files_moved, skipped=skipped)
 
 
-def os_error(error: OSError, path: Path | str) -> OSError:
-    """Return ``error`` again, naming ``path``.
+def os_error(
+    error: OSError, path: Path | str, new: Path | str | None = None
+) -> OSError:
+    """Return ``error`` again, naming ``path``, and ``new`` for a failed step.
 
     The helper works with open directories and reports an error without a
     path; a message needs one. Building the error from its number gives the
-    matching subclass, such as :class:`PermissionError`.
+    matching subclass, such as :class:`PermissionError`. A step's old path
+    becomes ``filename`` and its new path ``filename2``.
     """
     number = error.errno or errno.EIO
-    return OSError(number, os.strerror(number), str(path))
+    return OSError(
+        number, os.strerror(number), str(path), None, None if new is None else str(new)
+    )
 
 
 def apply_moves(
@@ -163,8 +168,9 @@ def apply_moves(
         CrossDeviceMoveError: When any planned move would cross filesystems
             on the destination. Raised before any rename runs, so dest is
             left untouched.
-        OSError: If a rename fails for another reason; it names the path.
-            The renames before it were made and stay.
+        OSError: If a rename fails for another reason; it names the step's
+            old and new paths, or the root. The renames before it were made
+            and stay.
     """
     plan = plan_replay(dir_moves, file_moves)
     try:
@@ -182,7 +188,8 @@ def apply_moves(
             f"filesystem than dest_root {dest_root}",
         ) from e
     except dest_helper.Failed as e:
-        raise os_error(e.error, dest_root / plan.steps[e.index][0]) from e
+        old, new = plan.steps[e.index]
+        raise os_error(e.error, dest_root / old, dest_root / new) from e
     except dest_helper.RootUnusable as e:
         raise os_error(e.error, dest_root) from e
     return tally(plan, outcomes, str(dest_root))

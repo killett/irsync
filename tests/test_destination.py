@@ -455,14 +455,17 @@ class TestRemoteRepliesMappedToWhatLocalRaises:
         self, monkeypatch
     ):
         # Behavior: "failed 13" after one outcome is a PermissionError
-        # naming the second step's old path.
-        # Bug caught: naming the first step, which was carried out.
+        # naming the second step's old path, and its new one.
+        # Bug caught: naming the first step, which was carried out; or the
+        # old path alone, which leaves the refusal unable to say where the
+        # entry was going.
         far = self._answering(monkeypatch, Reply((b"moved",), b"failed", 13))
 
         with pytest.raises(PermissionError) as excinfo:
             far.replay(dir_moves=[], file_moves=[("a", "b"), ("c", "d")])
 
         assert excinfo.value.filename == "nas:/backup/c"
+        assert excinfo.value.filename2 == "nas:/backup/d"
 
     @pytest.mark.parametrize(
         "reply",

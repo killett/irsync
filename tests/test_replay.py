@@ -100,9 +100,11 @@ class TestApplyMoves:
 
     def test_exdev_is_raised(self, tmp_path, monkeypatch):
         # Behavior: an EXDEV the check before the first rename did not
-        # foresee reaches the caller as an OSError that names the path.
+        # foresee reaches the caller as an OSError that names the step's
+        # old path and its new one.
         # Bug caught: swallowing it would report a move that was not made;
-        # an error without a path leaves the user guessing which file.
+        # an error without a path leaves the user guessing which file, and
+        # one without the new path cannot say where it was going.
         (tmp_path / "src.txt").write_text("x")
 
         def cross_device(*_args):
@@ -118,6 +120,7 @@ class TestApplyMoves:
             )
         assert exc_info.value.errno == errno.EXDEV
         assert exc_info.value.filename == str(tmp_path / "src.txt")
+        assert exc_info.value.filename2 == str(tmp_path / "dst.txt")
 
     def test_5th_h2_preflight_refuses_crossing_devices_before_any_rename(
         self, tmp_path, monkeypatch

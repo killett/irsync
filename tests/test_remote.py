@@ -250,6 +250,34 @@ class TestCall:
 
         assert excinfo.value.reason == "ssh: connect to host nas: Connection refused"
 
+    @pytest.mark.parametrize(
+        ("mode", "reason"),
+        [
+            (None, "cannot start ssh: No such file or directory"),
+            (0o644, "cannot start ssh: Permission denied"),
+        ],
+        ids=["not there", "not executable"],
+    )
+    def test_an_ssh_that_cannot_be_started_is_unreachable(self, tmp_path, mode, reason):
+        # Behavior: when the ssh program cannot be started at all (not on
+        # PATH, or not executable), the remote cannot be reached, and the
+        # reason says so in the operating system's words.
+        # Bug caught: the bare FileNotFoundError from starting ssh left
+        # call, so no refusal caught it; under ALL the drive was then
+        # "skipped (missing/unmounted drive)" and the run exited 0 without
+        # backing it up.
+        # Expected values: the C library's text for ENOENT and EACCES,
+        # which Linux and macOS share.
+        ssh = tmp_path / "ssh"
+        if mode is not None:
+            ssh.write_text("#!/bin/sh\nexit 0\n")
+            ssh.chmod(mode)
+
+        with pytest.raises(Unreachable) as excinfo:
+            remote.call([str(ssh), "nas", remote.REMOTE_COMMAND], _HELLO, host="nas")
+
+        assert (excinfo.value.host, excinfo.value.reason) == ("nas", reason)
+
     def test_a_whole_reply_counts_whatever_ssh_exits_with_afterwards(self):
         # Bug caught: discarding a complete reply because the connection
         # dropped during teardown would report a finished replay as lost.

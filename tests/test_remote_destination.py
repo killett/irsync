@@ -640,6 +640,43 @@ class TestARemoteThatIsNotReady:
         assert (src / SNAPSHOT_FILENAME).read_bytes() == snapshot
         assert ssh_calls() == ["rsync", "helper", "helper"]
 
+    def test_a_replay_step_that_fails_on_the_remote_stops_before_rsync(
+        self, tmp_path, basic_options, caplog, remote_host, ssh_calls
+    ):
+        # Behavior: a step that fails on the remote ("failed 2") is refused
+        # with the step's two paths and the error, worded locally; rsync
+        # does not run and the snapshot is kept.
+        # Bug caught: the error came back as a bare FileNotFoundError that
+        # left run_backup; under ALL that reads as a missing drive, a skip
+        # with exit status 0, for a drive whose replay stopped part-way.
+        # Expected values: the stand-in python3 works once (the readiness
+        # check), then answers the replay with errno 2 (ENOENT) before its
+        # first step, a/movie.mkv -> b/movie.mkv.
+        src, dest, before, snapshot = self._renamed(
+            tmp_path, remote_host, basic_options, caplog
+        )
+        real = (tmp_path / "stand-in-bin" / "python3").read_text().splitlines()[1]
+        used = tmp_path / "python3-was-used-once"
+        remote_python(
+            tmp_path,
+            f'if [ -e "{used}" ]; then cat >/dev/null; '
+            "printf 'irsync-helper 1 3.11\\nfailed 2\\n'; exit 0; fi\n"
+            f': > "{used}"\n{real}',
+        )
+
+        rc, _diffs = _backup(src, dest, remote_host, basic_options, caplog)
+
+        assert rc == EXIT_REFUSED
+        assert _refusals(caplog) == [
+            f"Refusing to continue: the replay failed at {remote_host}:{dest}/a/movie.mkv"
+            f" -> {remote_host}:{dest}/b/movie.mkv (No such file or directory). "
+            "Renames already made stay, and the next run skips them; rsync has not "
+            "run and the snapshot is unchanged."
+        ]
+        assert _user_files(dest) == before
+        assert (src / SNAPSHOT_FILENAME).read_bytes() == snapshot
+        assert ssh_calls() == ["rsync", "helper", "helper"]
+
 
 class TestAHostThatLooksLikeAnOption:
     def test_it_is_refused_before_any_process_starts(

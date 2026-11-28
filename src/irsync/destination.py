@@ -367,7 +367,8 @@ class RemoteDestination:
             CrossDeviceMoveError: If a planned move would cross filesystems
                 on the remote; nothing was renamed.
             OSError: If a rename fails for another reason; it names the
-                path. The renames before it were made and stay.
+                step's old and new paths, or the root. The renames before it
+                were made and stay.
             RemoteFailure: If the helper cannot run, the remote cannot be
                 reached, or the reply is not the helper's. Renames may have
                 been made; the next run skips them.
@@ -396,7 +397,8 @@ class RemoteDestination:
             )
         if reply.final == b"failed" and done < len(plan.steps):
             failed = OSError(reply.number, os.strerror(reply.number))
-            raise os_error(failed, f"{self._where}/{plan.steps[done][0]}")
+            old, new = plan.steps[done]
+            raise os_error(failed, f"{self._where}/{old}", f"{self._where}/{new}")
         if reply.final == b"root" and not done:
             raise os_error(
                 OSError(reply.number, os.strerror(reply.number)), self._where

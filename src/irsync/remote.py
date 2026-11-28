@@ -334,22 +334,26 @@ def call(
         What ssh exits with afterwards no longer matters.
 
     Raises:
-        Unreachable: If ssh exits with status 255, its own failure status,
-            before a whole reply arrived: it could not connect, or the
-            connection was lost.
+        Unreachable: If ssh cannot be started at all (not on ``PATH``, or
+            not executable), or exits with status 255, its own failure
+            status, before a whole reply arrived: it could not connect, or
+            the connection was lost.
         HelperUnavailable: If nothing came back and the status is not 255
             (no ``python3``, or a key that may only run rsync), or the
             remote Python is older than the helper needs.
         NotUnderstood: If what came back breaks the grammar, such as text
             a remote shell prints at login.
     """
-    proc = subprocess.Popen(  # noqa: S603 — an argument list built here, no shell
-        list(command),
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        start_new_session=True,
-    )
+    try:
+        proc = subprocess.Popen(  # noqa: S603 — an argument list built here, no shell
+            list(command),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+    except OSError as e:
+        raise Unreachable(host, f"cannot start ssh: {e.strerror}") from e
     if proc.stdin is None or proc.stdout is None or proc.stderr is None:
         raise RuntimeError("ssh was started without its pipes")
     wrote = bytearray()

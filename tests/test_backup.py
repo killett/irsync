@@ -953,6 +953,60 @@ class TestCrossDeviceReplayHandled:
         )
 
 
+class TestAFailedReplayStepIsRefused:
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+    def test_a_local_step_that_fails_is_refused_naming_both_paths(
+        self, tmp_path, basic_options, caplog
+    ):
+        # Behavior: a rename that fails on a local backup refuses the run
+        # with the step's old and new paths and the error; rsync does not
+        # run and the snapshot is kept.
+        # Bug caught: the OSError left the replay as it was; a
+        # PermissionError got the generic "permission denied during the
+        # backup" text, and a FileNotFoundError, under ALL, read as a
+        # missing drive and was skipped with exit status 0.
+        # Expected values: the backup's root is read-only (0o555), so the
+        # rename of a.txt to b.txt in it fails with EACCES.
+        src, dest = tmp_path / "src", tmp_path / "dest"
+        src.mkdir()
+        (src / "a.txt").write_text("hello")
+        assert (
+            run_backup(
+                source_arg=str(src),
+                destination_arg=str(dest),
+                options=basic_options,
+                args=_args(),
+            )
+            == 0
+        )
+        (src / "a.txt").rename(src / "b.txt")
+        snapshot = (src / SNAPSHOT_FILENAME).read_bytes()
+        dest.chmod(0o555)
+        try:
+            caplog.clear()
+            with caplog.at_level(logging.ERROR):
+                rc = run_backup(
+                    source_arg=str(src),
+                    destination_arg=str(dest),
+                    options=basic_options,
+                    args=_args(),
+                )
+        finally:
+            dest.chmod(0o755)
+
+        root = dest.resolve()
+        assert rc == EXIT_REFUSED
+        assert [m for m in caplog.messages if m.startswith("Refusing")] == [
+            f"Refusing to continue: the replay failed at {root}/a.txt -> "
+            f"{root}/b.txt (Permission denied). Renames already made stay, and "
+            "the next run skips them; rsync has not run and the snapshot is "
+            "unchanged."
+        ]
+        assert (dest / "a.txt").read_text() == "hello"
+        assert not (dest / "b.txt").exists()
+        assert (src / SNAPSHOT_FILENAME).read_bytes() == snapshot
+
+
 class TestProvenanceMismatchRejected:
     def test_snapshot_from_different_tree_is_rejected(
         self, tmp_path, make_tree, basic_options, monkeypatch
