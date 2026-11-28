@@ -394,9 +394,12 @@ class TestThePreamble:
         assert (done.returncode, done.stdout) == (3, _FIRST + b"\n")
         assert not marker.exists()
 
-    def test_it_uses_nothing_newer_than_python_3_0(self):
+    def test_it_uses_nothing_newer_than_python_3_4(self):
         # Bug caught: an f-string or a walrus in the preamble is a
         # SyntaxError on the very interpreters it exists to report.
+        # 3.4 is the floor because the remote command's -I is 3.4's; ast
+        # lets f-strings through at that feature version, so they are
+        # looked for by hand.
         ast.parse(remote.preamble().decode(), feature_version=(3, 4))
         assert b'f"' not in remote.preamble() and b"f'" not in remote.preamble()
 

@@ -69,10 +69,14 @@ class Destination(Protocol):
     """
 
     def ready(self) -> None:
-        """Make sure the destination can be looked at and renamed on.
+        """Make sure the helper runs where the destination is.
 
         Called before the preview when the diff has moves, so that a move
-        is listed only where it can be replayed.
+        is listed only where the helper can replay it. A look that
+        succeeded in this run already proves it; otherwise a remote
+        destination is asked with one ``hello``. The root itself is not
+        opened: a root that cannot be used is reported by the look or the
+        replay, which still comes before rsync.
 
         Raises:
             RemoteFailure: If a remote destination cannot run the helper,

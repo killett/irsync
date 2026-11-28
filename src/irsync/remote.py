@@ -5,9 +5,10 @@ the only text a remote shell ever parses. Everything else travels on that
 command's standard input, each part exactly as long as the number before it
 says:
 
-1. the preamble, a few lines every Python 3 can run, which opens the reply
-   with the format and Python versions and stops there on a Python too old
-   for the helper;
+1. the preamble, a few lines that any Python from 3.4 can run (the first
+   with ``-I``, which the remote command passes), which opens the reply with
+   the format and Python versions and stops there on a Python too old for
+   the helper;
 2. the helper, the source of :mod:`irsync.dest_helper` as it is packaged;
 3. one request, which the helper reads to its end.
 
@@ -52,7 +53,8 @@ imported in place of the standard library."""
 def preamble(min_python: tuple[int, int] = dest_helper.MIN_PYTHON) -> bytes:
     """Return the first program sent to the remote.
 
-    It must run on any Python 3, so it uses nothing newer than 3.0. It
+    It must run on any Python the remote command can start, 3.4 or later
+    since the command passes ``-I``, so it uses nothing newer than 3.4. It
     writes the reply's first line, exits with status 3 on a Python older
     than ``min_python``, and otherwise reads the helper and runs it.
 

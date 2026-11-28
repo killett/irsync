@@ -595,7 +595,8 @@ def test_no_remote_helper_is_a_flag_that_is_off_by_default():
 
     parser = _build_parser()
     assert parser.parse_args(["src", "h:/dst"]).no_remote_helper is False
-    assert parser.parse_args(["src", "h:/dst", "--no-remote-helper"]).no_remote_helper
+    flagged = parser.parse_args(["src", "h:/dst", "--no-remote-helper"])
+    assert flagged.no_remote_helper is True
     assert (
         "For a remote destination, run nothing there but rsync: a moved entry "
         "is deleted on the backup and sent again, and the lists leave out the "

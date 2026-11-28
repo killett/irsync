@@ -58,7 +58,11 @@ FreeBSD."""
 
 
 class BadRequest(Exception):
-    """A path in a request is not a plain relative path; nothing was touched."""
+    """A request was refused before anything was touched.
+
+    It is not whole, is not this format's, or names a path that is not a
+    plain relative one.
+    """
 
 
 class RootUnusable(Exception):
@@ -159,8 +163,8 @@ def _descend(root_fd: int, parts: Sequence[bytes]) -> tuple[int, int, str]:
 
     Each component is opened relative to the one before it and without
     following a symlink, so the kernel refuses a link wherever it sits and
-    whenever it was put there. One descriptor is held at a time, however
-    deep the path.
+    whenever it was put there. At most two descriptors are held at a time,
+    the second only while stepping down, however deep the path.
 
     Args:
         root_fd: A descriptor for the root.
@@ -217,8 +221,9 @@ def look(root: bytes, paths: Sequence[bytes]) -> Iterator[tuple[str, int, int] |
     A path is absent when nothing is there, when one of its parents is
     missing, or when one of its parents is not a real directory: a
     symlinked one is never followed. A directory found missing or not real
-    is remembered, so nothing below it is examined again; callers that sort
-    their paths also get one walk per directory.
+    is remembered, so nothing below it is examined again. Consecutive paths
+    in the same directory share one walk to it, which sorting the paths
+    makes the usual case.
 
     Nothing is touched until the first answer is asked for, and nothing at
     all when there are no paths.
@@ -233,7 +238,8 @@ def look(root: bytes, paths: Sequence[bytes]) -> Iterator[tuple[str, int, int] |
 
     Raises:
         BadRequest: If a path is empty, absolute, or has an empty, ``.`` or
-            ``..`` component; raised before anything is examined.
+            ``..`` component, or contains a NUL; raised before anything is
+            examined.
         RootUnusable: If the root cannot be opened for a reason other than
             its absence.
         Failed: If a path cannot be examined for a reason other than its
@@ -482,8 +488,9 @@ def run_steps(
 
     Yields:
         Per step ``"moved"``, ``"missing"``, ``"exists"`` or ``"symlink"``:
-        see :func:`_step`. Every outcome but ``"moved"`` leaves the backup
-        as it was.
+        see :func:`_step`. Every outcome but ``"moved"`` renames nothing;
+        parents made for a new path stay, though, when the rename then
+        finds the name taken or the entry gone, or fails.
 
     Raises:
         BadRequest: If a path is empty, absolute, or has an empty, ``.`` or

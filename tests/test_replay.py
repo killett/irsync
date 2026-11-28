@@ -226,7 +226,7 @@ class TestApplyMoves:
         # decision 9: if apply_moves was killed mid-flight on a previous
         # run, the dest now has SOME files at their new paths and the rest
         # at their old paths. The next run computes the same plan against
-        # the unchanged source baseline; _move_no_clobber must skip the
+        # the unchanged source baseline; the replay must skip the
         # already-moved files (target exists) and apply the rest, with no
         # error. Until this test, this behavior was claimed but unverified.
         for i in range(6):
