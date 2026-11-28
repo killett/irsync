@@ -43,7 +43,10 @@ jobs:
   # plays the remote's python3 wherever a test runs the helper as a remote
   # would (tests/conftest.py, HELPER_PYTHON).
   helper-floor:
-    runs-on: ubuntu-latest
+    # Python 3.9 is past its end of life and has no build for the image that
+    # ubuntu-latest now names (26.04), so this job stays on the last image
+    # that has one. When 24.04 is retired, the 3.9 must come from elsewhere.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
