@@ -37,7 +37,7 @@
     {
       "id": 5,
       "subject": "Task 5: One ssh command, and no host that reads as an option",
-      "status": "pending",
+      "status": "completed",
       "description": "**Goal:** Build ssh's argument list in one place (`irsync.ssh`) for rsync's `-e` and for the helper, and refuse a remote endpoint whose user or host begins with `-` when the endpoints are resolved.\n\n**Files:**\n- Create: `src/irsync/ssh.py`\n- Modify: `src/irsync/paths.py`\n- Modify: `src/irsync/options.py`\n- Modify: `src/irsync/rsync_runner.py`\n- Create: `tests/test_ssh.py`\n- Modify: `tests/test_paths.py`\n- Modify: `tests/test_options.py`\n- Modify: `tests/test_remote_destination.py`\n\n**Acceptance Criteria:**\n- [ ] `ssh_program(port, key)` is `ssh` plus `-p` and `-i` only when given; `rsync_rsh` is the same list as one string that rsync splits back into it, equal to what 0.2.0 built\n- [ ] `build_rsync_command` takes its `-e` value from `rsync_rsh`\n- [ ] `check_remote` raises `ValueError` for a user or host beginning with `-` and accepts a dash anywhere else\n- [ ] `resolve_endpoints` refuses such an endpoint as source or as destination, and `run_backup` raises before any process is started\n- [ ] `pixi run test -q` ends with `670 passed, 4 skipped`\n\n**Verify:** `pixi run test -q tests/test_ssh.py tests/test_paths.py tests/test_options.py tests/test_remote_destination.py` \u2192 `110 passed`\n\nThe steps, with every code block and diff, are in `docs/superpowers/plans/2026-11-28-replay-over-ssh.md` under \"Task 5: One ssh command, and no host that reads as an option\". Read the plan's Global Constraints first.\n\n```json:metadata\n{\"files\": [\"src/irsync/ssh.py\", \"src/irsync/paths.py\", \"src/irsync/options.py\", \"src/irsync/rsync_runner.py\", \"tests/test_ssh.py\", \"tests/test_paths.py\", \"tests/test_options.py\", \"tests/test_remote_destination.py\"], \"verifyCommand\": \"`pixi run test -q tests/test_ssh.py tests/test_paths.py tests/test_options.py tests/test_remote_destination.py` \\u2192 `110 passed`\", \"acceptanceCriteria\": [\"`ssh_program(port, key)` is `ssh` plus `-p` and `-i` only when given; `rsync_rsh` is the same list as one string that rsync splits back into it, equal to what 0.2.0 built\", \"`build_rsync_command` takes its `-e` value from `rsync_rsh`\", \"`check_remote` raises `ValueError` for a user or host beginning with `-` and accepts a dash anywhere else\", \"`resolve_endpoints` refuses such an endpoint as source or as destination, and `run_backup` raises before any process is started\", \"`pixi run test -q` ends with `670 passed, 4 skipped`\"], \"modelTier\": \"mechanical\"}\n```",
       "blockedBy": [
         4
@@ -89,5 +89,5 @@
       ]
     }
   ],
-  "lastUpdated": "2026-11-28T20:04:05Z"
+  "lastUpdated": "2026-11-28T20:53:35Z"
 }
