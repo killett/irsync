@@ -27,11 +27,22 @@ import os
 import stat
 import sys
 from collections.abc import Callable, Iterator, Sequence
+from typing import BinaryIO
 
 try:
     import ctypes
 except ImportError:  # a Python built without it: the fallback in _rename applies
     ctypes = None  # type: ignore[assignment]
+
+FORMAT = 1
+"""The version of the request and reply format (see :func:`serve`).
+
+Both ends always come from the same irsync, since the helper is sent with
+every request, so the format can change with any release.
+"""
+
+MIN_PYTHON = (3, 9)
+"""The oldest Python this file runs on."""
 
 _DIR_FLAGS: int = os.O_DIRECTORY | os.O_CLOEXEC | getattr(os, "O_PATH", os.O_RDONLY)
 """How a directory is opened: as a handle to walk through, never to list.
@@ -509,3 +520,122 @@ def run_steps(
             yield outcome
     finally:
         os.close(root_fd)
+
+
+def resolve_root(text: bytes) -> bytes:
+    """Resolve a remote root as the remote shell resolves it for rsync.
+
+    Args:
+        text: The path as typed after ``host:``.
+
+    Returns:
+        The path to open: the home directory for ``~`` alone, the rest
+        below it for ``~/...``, and anything else unchanged, so that a
+        relative path counts from the directory this process started in,
+        which is where rsync's own remote side starts too.
+    """
+    if text == b"~" or text.startswith(b"~/"):
+        return os.path.expanduser(text)
+    return text
+
+
+def _parse(data: bytes) -> tuple[bytes, bytes, list[bytes], list[int]]:
+    """Take a request apart, refusing one that is not whole.
+
+    Returns:
+        ``(op, root, strings, counts)``: the operation, the root as sent,
+        the strings after the root, and the numbers from the header.
+
+    Raises:
+        BadRequest: If the header is not this format's, the end marker is
+            missing, or the strings are not as many as the header says. A
+            request cut short anywhere fails one of the three.
+    """
+    head, newline, rest = data.partition(b"\n")
+    fields = head.split(b" ")
+    if not newline or fields[:2] != [b"irsync-request", b"%d" % FORMAT]:
+        raise BadRequest("header")
+    if len(fields) < 3 or not all(field.isdigit() for field in fields[3:]):
+        raise BadRequest("header")
+    op, counts = fields[2], [int(field) for field in fields[3:]]
+    if (op, len(counts)) == (b"hello", 0):
+        expected = 0
+    elif (op, len(counts)) == (b"look", 1):
+        expected = counts[0]
+    elif (op, len(counts)) == (b"replay", 2):
+        expected = counts[0] + 2 * counts[1]
+    else:
+        raise BadRequest("operation")
+    if not rest.endswith(b"\0end\n"):
+        raise BadRequest("not whole")
+    root, *strings = rest[: -len(b"\0end\n")].split(b"\0")
+    if len(strings) != expected:
+        raise BadRequest("count")
+    return op, root, strings, counts
+
+
+def serve(stdin: BinaryIO, stdout: BinaryIO) -> None:
+    """Answer one request.
+
+    A request is a header line, the root and the other strings each ended
+    by a NUL, and a closing line::
+
+        irsync-request 1 <op> <counts>
+        <root>NUL <string>NUL ... end
+
+    ``hello`` has no counts and no strings. ``look <n>`` has ``n`` paths.
+    ``replay <c> <s>`` has ``c`` paths to check, then ``s`` steps of two
+    strings each, old and new.
+
+    The whole request is read and checked before anything is done, so one
+    that was cut short changes nothing. The reply is ASCII lines: one per
+    item, in the order asked (``-`` or ``<type> <size> <mtime_ns>`` for a
+    look; ``moved``, ``missing``, ``exists`` or ``symlink`` for a replay),
+    then one final line:
+
+    - ``ok``: every item was answered;
+    - ``failed <errno>``: the next item could not be done;
+    - ``xdev <index>``: before any step, that check path is on another
+      filesystem;
+    - ``root <errno>``: before any item, the root cannot be opened;
+    - ``bad-request``: before any item, the request was not whole or named
+      a path that is not a plain relative one.
+
+    No line carries a file name or free text. The line that opens a reply,
+    with the format and Python versions, is written by the caller's
+    preamble before this file is even read (see :mod:`irsync.remote`).
+
+    Args:
+        stdin: Where the request is read from, to its end.
+        stdout: Where the reply is written.
+    """
+
+    def say(line: str) -> None:
+        stdout.write(line.encode("ascii") + b"\n")
+
+    try:
+        op, root, strings, counts = _parse(stdin.read())
+        root = resolve_root(root)
+        if op == b"look":
+            for answer in look(root, strings):
+                say("-" if answer is None else "%s %d %d" % answer)
+        elif op == b"replay":
+            checks, flat = strings[: counts[0]], strings[counts[0] :]
+            steps = [(flat[i], flat[i + 1]) for i in range(0, len(flat), 2)]
+            for outcome in run_steps(root, checks, steps):
+                say(outcome)
+    except BadRequest:
+        say("bad-request")
+    except RootUnusable as e:
+        say("root %d" % (e.error.errno or 0))
+    except CrossDevice as e:
+        say("xdev %d" % e.index)
+    except Failed as e:
+        say("failed %d" % (e.error.errno or 0))
+    else:
+        say("ok")
+    stdout.flush()
+
+
+if __name__ == "__main__":
+    serve(sys.stdin.buffer, sys.stdout.buffer)

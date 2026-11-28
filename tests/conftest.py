@@ -4,6 +4,7 @@ import argparse
 import os
 import random
 import subprocess
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -20,6 +21,13 @@ DRIVE_IDS = ("A", "B", "C", "D")
 # that need a configured drive whose directory does NOT exist.
 SOURCE_DRIVE = DRIVE_IDS[0]
 BACKUP_DRIVE = DRIVE_IDS[-1]
+
+# The interpreter that plays the remote's python3 wherever a test runs the
+# helper as a remote would. irsync itself needs Python 3.12, the helper only
+# 3.9 (irsync.dest_helper.MIN_PYTHON): point this variable at a 3.9 to prove
+# it, as CI's helper-floor job does. Locally:
+#   pixi exec --spec "python=3.9.*" python -c "import sys; print(sys.executable)"
+HELPER_PYTHON = os.environ.get("IRSYNC_TEST_HELPER_PYTHON") or sys.executable
 
 
 @pytest.fixture
