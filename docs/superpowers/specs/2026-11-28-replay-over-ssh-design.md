@@ -608,8 +608,46 @@ The text above is left as approved.
 - **Testing 5**, the planted `json.py`: the test plants `ctypes.py`, a
   module the helper does import, and runs at the wire level, not end to
   end.
-- **Not served yet:** a bracketed IPv6 destination (`[::1]:/x`) is refused
-  with message (a) and the daemon reason, because the endpoint is split at
-  its first colon for the helper. rsync itself reaches such a host, and
-  `--no-remote-helper` works. Recorded in `PROGRESS.md` under Open
+- **Not served yet:** a host in brackets, whatever the address
+  (`[::1]:/x`, `[2001:db8::1]:/x`, `user@[...]:/x`), is refused with message
+  (a) and the reason "a host in brackets is not served by the helper yet",
+  with no connection made: split at its first colon for the helper, such an
+  endpoint names no host the helper could reach. rsync itself reaches such a
+  host, and `--no-remote-helper` works. (Corrected after the final review:
+  before, only an address beginning with `::` was refused, with the daemon
+  reason, and `[2001:db8::1]:/x` started ssh for a host named `[2001`.)
+  Recorded in `PROGRESS.md` under Open questions.
+- **A replay step that fails** (sections 4 and 6, "the same exception as
+  today"; found in the final review): an error at a step, a local rename's
+  or a remote's `failed N`, is a refusal of its own, exit 2: `Refusing to
+  continue: the replay failed at PATH (REASON). Renames already made stay,
+  and the next run skips them; rsync has not run and the snapshot is
+  unchanged.` `PATH` is the step's old and new paths, escaped, as `OLD ->
+  NEW`; `REASON` is the error's text, worded locally. The orchestrator's
+  outer handlers read `FileNotFoundError` and `NotADirectoryError` as a
+  missing drive, so an `ALL` run skipped the drive with exit status 0 after
+  a replay that stopped part-way, and any other errno was a traceback. For a
+  local destination this replaces a traceback (a full or read-only backup),
+  the generic "permission denied during the backup" refusal, and that
+  missing-drive skip.
+- **ssh that cannot be started** (not on `PATH`, or not executable) is an
+  unreachable remote, with the reason "cannot start ssh: " and the system's
+  text, so it gets message (b); section 5's table has no row for it. It used
+  to escape as a bare `OSError`, which an `ALL` run took for a missing drive
+  and skipped with exit status 0.
+- **The cross-device refusal** (section 6, "as now"): it no longer shows the
+  two device numbers, and it names the path as given below the destination,
+  not resolved through symlinks as 0.2.0 did; the path is escaped, as are the
+  names in the replay's warnings (AD-34). A remote destination has no local
+  device numbers to show.
+- **A local backup folder that can be searched but not read, on macOS**
+  (section 6 lists the differences for a local destination; this is one
+  more): without `O_PATH` the helper opens each directory for reading, so a
+  look or a replay at a path below such a folder (mode 0311, say) refuses
+  the run, where 0.2.0 renamed by path. Simulated on Linux by taking
+  `O_PATH` away; not run on macOS. Recorded in `PROGRESS.md` under Open
   questions.
+- **A look's mtime may have up to 28 digits** (section 4's grammar): a
+  64-bit count of seconds in nanoseconds, as `lstat` gives a local
+  destination, so a remote one answers the same file. The longest reply
+  line is then 52 bytes, inside the 64-byte bound.

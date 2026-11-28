@@ -48,9 +48,10 @@ irsync /mnt/data backup@nas:/srv/backups/data --yes
 
 # Also back up what is normally skipped (.Trash-*, .cache,
 # unfinished_downloads). This always runs rsync, changed or not. To a
-# local backup the preview lists those names too, checked against the
-# backup, except a file there that only the backup has and the last run
-# did not record, which rsync deletes; --dry-run shows every file.
+# local backup, or a remote one through the helper, the preview lists
+# those names too, checked against the backup, except a file there that
+# only the backup has and the last run did not record, which rsync
+# deletes; --dry-run shows every file.
 irsync /mnt/data /mnt/data_backup --no-exclude
 
 # Take a baseline snapshot without backing up (e.g. before a big reorg).
@@ -75,8 +76,9 @@ Nothing is installed on the remote and nothing is left there.
   and rsync connect the same way. ssh gets no terminal from irsync, so the key
   has to work without a passphrase prompt (an agent, or a key without one).
 - **What the helper can do.** Inside the backup it looks at entries, creates
-  folders and renames. It cannot delete, cannot overwrite, and cannot read or
-  write file contents; it never follows a symlinked folder. No file name is
+  folders and renames. It cannot delete, and cannot read or write file
+  contents. It does not overwrite: on Linux the kernel refuses, and elsewhere
+  the helper looks first. It never follows a symlinked folder. No file name is
   ever passed to a remote shell, and nothing the remote sends back is printed
   unescaped.
 - **When it runs.** Only when a run has moves to replay, or has to check what
@@ -87,8 +89,9 @@ Nothing is installed on the remote and nothing is left there.
   [Safety](#safety).
 
 The destination path is used as you type it: absolute, relative to the remote
-login directory, or `~/...`. A path beginning with `~otheruser` and rsync's
-daemon syntax (`host::module`) get no helper.
+login directory, or `~/...`. A path beginning with `~otheruser`, rsync's
+daemon syntax (`host::module`) and a host in brackets (`[2001:db8::1]:/path`)
+get no helper.
 
 ## Configuration
 

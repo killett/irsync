@@ -38,8 +38,9 @@ A single run proceeds as follows:
    cannot be asked, and its diff reports no moves (AD-37).
 3. **Replay detected moves on the dest.** The renames are planned locally
    (`plan_replay`) and carried out on the dest tree by `dest_helper` (nothing
-   overwritten, no symlinked directory followed, a cross-filesystem check
-   before the first rename; AD-40) **before** rsync runs, so rsync sees files
+   overwritten: the kernel refuses on Linux, elsewhere the helper looks first;
+   no symlinked directory followed; a cross-filesystem check before the first
+   rename; AD-40) **before** rsync runs, so rsync sees files
    already in their new locations.
    The orchestrator reaches it through `Destination.replay` (AD-38): in this
    process for a local destination, over ssh for a remote one (AD-39). When
@@ -94,29 +95,29 @@ and a run with nothing to do starts no ssh to a remote one.
 | `test_display.py` | `display_name`: undecodable bytes, ASCII and other controls, format and separator characters, backslash doubling, ordinary names unchanged |
 | `test_snapshot.py` | snapshot round-trip (incl. `SnapshotCorrupt` for malformed or non-object lines, missing keys and invalid types, a file with no rows, wrongly typed values, paths irsync could not have written, a snapshot path that is a directory or FIFO; dotted names still valid; non-UTF-8 round-trip, streaming read, depth-1500 walk) |
 | `test_diff.py` | diff/move detection (incl. symlink add/delete/replace, NFS-sim via real `snapshot_tree` + forged row, real rename, type-"o" add/delete, type-change at same path, real-syscall kernel inode reuse — skips where btime collapses to mtime) |
-| `test_replay.py` | `apply_moves` behavior (incl. moves through a symlinked directory skipped, a symlinked destination root still replayed), `plan_replay` and `tally`, and the four faults the helper fixed, each failing on the code before it: a folder swapped for a symlink during the replay, a file where a parent should be, a renamed symlink to another filesystem, a stale symlinked folder to another filesystem |
-| `test_dest_helper.py` | The helper's rules on real trees (AD-40): `look` (order, absence, symlinked folders, a folder that can be searched but not listed, bad paths, one lookup for a missing folder, one walk per folder, three descriptors at most, none left open) and `run_steps` (every outcome and their order, nothing overwritten by the kernel or by the fallback, a link put in place after the walk or where a parent is being made, a source that vanishes, the cross-filesystem check through `_device`, a failing step) |
+| `test_replay.py` | `apply_moves` behavior (incl. moves through a symlinked directory skipped, a symlinked destination root still replayed, a failed step naming its old and new paths, the cross-device refusal's path escaped), `plan_replay` and `tally` (the names in its log lines escaped), and the four faults the helper fixed, each failing on the code before it: a folder swapped for a symlink during the replay, a file where a parent should be, a renamed symlink to another filesystem, a stale symlinked folder to another filesystem |
+| `test_dest_helper.py` | The helper's rules on real trees (AD-40): `look` (order, absence, symlinked folders at the root and inside a real one, a folder that can be searched but not listed, bad paths, one lookup for a missing folder and nothing hidden beside it, one walk per folder, three descriptors at most, none left open) and `run_steps` (every outcome and their order, nothing overwritten by the kernel or by the fallback, the fallback when `renameat2` answers `EINVAL` or `ENOSYS`, a link put in place after the walk or where a parent is being made, a source that vanishes, the cross-filesystem check through `_device` and `serve`'s `xdev` reply, a failing step) |
 | `test_helper_wire.py` | The helper as a remote runs it, by starting `HELPER_PYTHON` with the loader and crafted bytes: each request and its reply, names as bytes, the root as typed (relative, `~`), a request cut short at every byte and malformed ones changing nothing, the remote command through each login shell installed (sh, bash, dash, zsh, fish, tcsh), a module planted where the command starts, a Python too old, and the helper standing alone (parses as 3.9, imports only the standard library, uses only the pinned `os` calls) |
-| `test_remote.py` | `helper_command`; the reply grammar (`read_reply`: every line, lines outside it, too many items, an over-long line left unread, a number too large to be an errno, output that ends early); `call` against the real helper and against fake remotes: no Python, a Python too old, ssh failing, a whole reply before a bad exit, text before the first line escaped, a reply that ends early, bytes that never make a line (what a key whose forced command is `rsync --server` sends), a remote that never stops talking, one that never reads |
-| `test_destination.py` | `LocalDestination` on real files: types, absence, a missing root, a symlinked folder not followed, a symlinked root followed, an unreadable folder, no access for no paths, one lookup for a missing folder, paths asked folder by folder, replay. `RemoteDestination` through the stand-in ssh: the same answers and the same replay as a local destination, a relative root, an unreadable folder or root naming the remote path, no ssh for nothing to do, `ready()` connecting once, a remote without Python, endpoints the helper cannot serve; and crafted replies mapped to what a local destination raises |
+| `test_remote.py` | `helper_command`; the reply grammar (`read_reply`: every line, lines outside it, too many items, an over-long line left unread, a number too large to be an errno, output that ends early); `call` against the real helper and against fake remotes: ssh that cannot be started, no Python, the remote's last error line cut and escaped and only the tail of its error output kept, a Python too old, ssh failing, a whole reply before a bad exit, text before the first line escaped, a reply that ends early, bytes that never make a line (what a key whose forced command is `rsync --server` sends), a remote that never stops talking, one that never reads |
+| `test_destination.py` | `LocalDestination` on real files: types, absence, a missing root, a symlinked folder not followed, a symlinked root followed, an unreadable folder, no access for no paths, one lookup for a missing folder, paths asked folder by folder, replay. `RemoteDestination` through the stand-in ssh: the same answers and the same replay as a local destination, a relative root, an unreadable folder or root naming the remote path, no ssh for nothing to do, `ready()` connecting once, a remote without Python, endpoints the helper cannot serve (a host in brackets among them); and crafted replies mapped to what a local destination raises (a failed step naming both paths, the cross-device path escaped) |
 | `test_baseline.py` | `split_hints`, `holds` (both edges of the whole second), the 2026-11-25 design's section 1 table through `compute_changes`, `moved_out_candidates`, and the invariant that a run with the excludes lists nothing under an excluded name |
 | `test_excluded_names.py` | end to end with the real rsync and a local destination (AD-36): the reproduced cases 1 to 4, folders moved out, the whole-second rule against rsync itself, a backup that cannot be read, the note, and no lookup without a file moved out |
-| `test_remote_destination.py` | end to end to a remote destination through `remote_host`. With the helper (AD-39): a renamed folder and a moved file renamed on the remote with their inodes kept, the helper using the user's port and key, a large rename replayed, `--no-exclude` listing what the remote holds, a file moved out of an excluded folder renamed, no ssh for a run with nothing to do, only rsync for a run without moves, `--dry-run`, relative and `~/` destinations. Not ready (AD-41): no Python (with a move, and under `--no-exclude`), unreachable, a shell that prints at login, a replay that does not finish. With `--no-remote-helper` (AD-37): moves listed as deleted and created, the note and the warning, the >50% guard and its added sentence, `--no-exclude` leaving the excluded names out of the lists. A host that looks like an option refused before any process starts |
+| `test_remote_destination.py` | end to end to a remote destination through `remote_host`. With the helper (AD-39): a renamed folder and a moved file renamed on the remote with their inodes kept, the helper using the user's port and key, a large rename replayed, `--no-exclude` listing what the remote holds, a file moved out of an excluded folder renamed, no ssh for a run with nothing to do, only rsync for a run without moves, `--dry-run`, relative and `~/` destinations. Not ready (AD-41): no Python (with a move, and under `--no-exclude`), unreachable, a shell that prints at login, a replay that does not finish (the helper gone, the connection lost, a reply not the helper's), a step that fails on the remote. With `--no-remote-helper` (AD-37): moves listed as deleted and created, the note and the warning, the >50% guard and its added sentence, `--no-exclude` leaving the excluded names out of the lists. A host that looks like an option refused before any process starts |
 | `test_rsync_runner.py` | rsync invocation + subprocess isolation (incl. `start_new_session`, KeyboardInterrupt-during-stream, killpg-on-cancel, SIGTERM handler installed/restored/raises), and `exclude_matcher` checked against what real rsync copies |
 | `test_options.py` | config-backed endpoint resolution (drive ids and named endpoints from an invented-id `drivecfg` config, plain paths, remotes), `Options` without a config, `all_backups` from `backup_order`, `needs_drive_config`'s rules, `resolve_source` |
 | `test_preflight.py` | pre-flight identity checks: `mount_gate_root`, `check_mounted` (exemptions, `role`-specific exceptions), `foreign_dest_entries`, `split_top_level` (exclude-first grouping, `--no-exclude`, exact name matching), `source_root_is_empty`, `fresh_snapshot_is_empty`, `check_rsync_available` |
 | `test_cli.py` | end-to-end `python -m irsync` runs plus in-process `main` calls: flag validation (incl. parse-time rejection of `--force --no-snapshot` and `--allow-massive-delete --no-snapshot`), lazy config loading (no config for plain paths, `--config`, `--snapshot-only` fallbacks, broken-config refusals), and help text |
 | `test_main.py` | `python -m irsync` exit-code propagation: a stubbed `main` return value becomes the process exit status, and an unstubbed held-lock run exits 75 |
-| `test_backup.py` | orchestrator coverage (incl. persist ordering, dest orphan cleanup, pager session detachment, dest-untouched-on-no-change, fsync-before-replace ordering, a corrupt snapshot refusing only its own drive, a snapshot path outside the tree refused with files outside the backup untouched, a source symlink replaced by a directory writing nothing outside the backup, an `ALL` run surviving a bad snapshot or an unexpected per-drive error while missing rsync still stops it, excluded paths left out of the diff: trash moves, restores, an emptied trash, `--no-exclude`; `--no-exclude` reaching rsync on an unchanged source, its preview note, and the short-circuit kept for an empty exclude list; a file replaced by a folder of the same name with a file moved into it) |
+| `test_backup.py` | orchestrator coverage (incl. persist ordering, dest orphan cleanup, pager session detachment, dest-untouched-on-no-change, fsync-before-replace ordering, a corrupt snapshot refusing only its own drive, a snapshot path outside the tree refused with files outside the backup untouched, a source symlink replaced by a directory writing nothing outside the backup, an `ALL` run surviving a bad snapshot or an unexpected per-drive error while missing rsync still stops it, excluded paths left out of the diff: trash moves, restores, an emptied trash, `--no-exclude`; `--no-exclude` reaching rsync on an unchanged source, its preview note, and the short-circuit kept for an empty exclude list; a file replaced by a folder of the same name with a file moved into it; a failed local replay step refused naming both paths; `--no-remote-helper` leaving a local destination's replay alone) |
 | `test_integration.py` | 4 end-to-end tests: umbrella exercising every reproducible bug from passes 1-7 + symlink add/delete + 8 random fuzz moves; cross-device refusal via real preflight; isolated H1 symlink add/delete regression net; `--no-snapshot --yes` audit-trail invariant. Pickers use the 10-attempt no-op retry loops from `make_random_moves.py` |
 
-Total: 795 tests with the replay over ssh (design of 2026-11-28); 520 on
-2026-11-26, 432 on 2026-11-23, 425 on 2026-11-22, 381 on 2026-10-19, 337 at the
-2026-10-18 hygiene pass, 168 at the pass-10 migration. Some skip by design: the
-kernel inode-reuse btime test where btime collapses to mtime (e.g. tmpfs), and
-one test per login shell that is not installed (zsh, fish and tcsh on a plain
-Linux machine), so such a run reports 791 passed, 4 skipped, or 792 passed, 3
-skipped when the inode-reuse test runs.
+Total: 815 tests with the replay over ssh (design of 2026-11-28) and the fixes
+of its final review; 520 on 2026-11-26, 432 on 2026-11-23, 425 on 2026-11-22,
+381 on 2026-10-19, 337 at the 2026-10-18 hygiene pass, 168 at the pass-10
+migration. Some skip by design: the kernel inode-reuse btime test where btime
+collapses to mtime (e.g. tmpfs), and one test per login shell that is not
+installed (zsh, fish and tcsh on a plain Linux machine), so such a run reports
+811 passed, 4 skipped, or 812 passed, 3 skipped when the inode-reuse test runs.
 
 ## Architectural decisions
 
@@ -898,8 +899,10 @@ on a Python older than 3.9.
 - **Its own session**, ended with its whole group (AD-16).
 - **The root** is the text after `host:` as typed: absolute, relative to the
   directory the remote command starts in (where rsync resolves it too), or
-  below the home directory for `~` and `~/`. `~name` and rsync's daemon syntax
-  are not served; AD-41 applies to them.
+  below the home directory for `~` and `~/`. `~name`, rsync's daemon syntax
+  and a host in brackets (an IPv6 address, which split at its first colon
+  names no host the helper could reach) are not served; AD-41 applies to
+  them, with no connection made.
 - **Only when needed.** A look when hints must be checked (AD-36), a `hello`
   before the preview when the diff has moves and no look has proved the helper
   yet, and the replay: up to three ssh connections in a run where 0.2.0 made
@@ -971,8 +974,8 @@ cross-device moves, every time.
 
 When a run needs the helper, for a look or for moves, and it cannot run on the
 remote (no `python3`, one older than 3.9, a key that may only run rsync, a
-`~name` path, daemon syntax), the run exits 2 before the preview with nothing
-written. The message names the reason, what the helper was needed for, and
+`~name` path, daemon syntax, a host in brackets), the run exits 2 before the
+preview with nothing written. The message names the reason, what the helper was needed for, and
 `--no-remote-helper`. With that flag the helper is never tried and the run is
 AD-37's in every respect.
 
@@ -984,12 +987,18 @@ and status 2, and is refused this way (probed with rsync 3.4.1 on 2026-11-28;
 `rrsync` itself was not run).
 
 Two other failures are refused without offering the flag, since rsync fails
-there as well: ssh exiting with 255, its own failure status, before a whole
+there as well: ssh that cannot be started at all (not on `PATH`, or not
+executable) or that exits with 255, its own failure status, before a whole
 reply arrived (it could not connect, or lost the connection), and a reply that
 breaks the grammar (a remote shell that prints text at login). When the replay
 does not finish after the confirmation, the run stops before rsync and keeps
 the snapshot: nothing was deleted, and the next run plans the same moves and
-skips those already made.
+skips those already made. A step that fails, a local rename's error or a
+remote's `failed N`, stops the run the same way with a refusal of its own that
+names the step's old and new paths and the error. It replaces what such an
+error gave before, for a local destination as for a remote one: a traceback,
+a generic permission refusal, or under `ALL` a skip as a missing drive with
+exit status 0.
 
 Refusing, and not falling back to AD-37 on its own, is the owner's decision
 (2026-11-28): under `--yes` nobody reads the note, and deleting and re-sending
