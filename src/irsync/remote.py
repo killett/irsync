@@ -13,15 +13,30 @@ says:
 
 So code and data never mix, nothing is written on the remote, and the
 helper is always this irsync's own (2026-11-28 design, section 3).
+
+What comes back is checked against a fixed grammar (section 4). A reply has
+no file name and no free text in it, so whatever a remote sends, it cannot
+name a local path, run anything here, or write to the terminal.
 """
 
 from __future__ import annotations
 
+import contextlib
 import functools
+import os
+import re
+import signal
+import subprocess  # noqa: S404 — starting ssh is the point of this module
+import threading
 from collections.abc import Sequence
+from dataclasses import dataclass
 from importlib import resources
+from pathlib import Path
+from typing import IO
 
 from irsync import dest_helper
+from irsync.display import display_name
+from irsync.ssh import ssh_program
 
 LOADER = "import sys;exec(sys.stdin.buffer.read(int(sys.stdin.buffer.readline())))"
 """The Python the remote command runs: read a length, then run that much of stdin."""
@@ -91,3 +106,311 @@ def encode_request(
     head = " ".join(["irsync-request", str(dest_helper.FORMAT), op, *map(str, counts)])
     body = b"".join(string + b"\0" for string in (root, *strings))
     return head.encode("ascii") + b"\n" + body + b"end\n"
+
+
+def helper_command(
+    userhost: str, ssh_port: int | None = None, ssh_key: str | Path | None = None
+) -> list[str]:
+    """Return the argument list that runs the helper on ``userhost``.
+
+    It starts from :func:`~irsync.ssh.ssh_program`, the list rsync's ``-e``
+    is built from. Added for this connection only: no terminal (``-T``), no
+    X11 (``-x``), agent (``-a``) or port forwarding. ``--`` ends the
+    options; :func:`~irsync.paths.check_remote` has refused a ``userhost``
+    that begins with ``-`` long before.
+
+    Args:
+        userhost: ``[user@]host``.
+        ssh_port: The port the user chose, or None.
+        ssh_key: The identity file the user chose, or None.
+
+    Returns:
+        The command, for ``subprocess`` without a shell.
+    """
+    return [
+        *ssh_program(ssh_port, ssh_key),
+        "-T",
+        "-x",
+        "-a",
+        "-o",
+        "ClearAllForwardings=yes",
+        "--",
+        userhost,
+        REMOTE_COMMAND,
+    ]
+
+
+class RemoteFailure(Exception):
+    """A remote backup could not be asked or renamed on.
+
+    Attributes:
+        host: The machine, as the user named it.
+        reason: What happened, safe to print: anything the remote wrote has
+            been through :func:`~irsync.display.display_name`.
+    """
+
+    def __init__(self, host: str, reason: str) -> None:
+        """Keep the host and the reason."""
+        super().__init__(f"{host}: {reason}")
+        self.host = host
+        self.reason = reason
+
+
+class HelperUnavailable(RemoteFailure):
+    """The helper cannot run on the remote: no usable ``python3``, or no shell."""
+
+
+class Unreachable(RemoteFailure):
+    """ssh could not connect, or lost the connection."""
+
+
+class NotUnderstood(RemoteFailure):
+    """What came back is not a reply the helper sends."""
+
+
+@dataclass(frozen=True)
+class Reply:
+    """A reply that matched the grammar.
+
+    Attributes:
+        items: The item lines, in the order of the request.
+        final: The word of the final line: ``b"ok"``, ``b"failed"``,
+            ``b"xdev"``, ``b"root"`` or ``b"bad-request"``.
+        number: The final line's number, or 0 when it has none.
+    """
+
+    items: tuple[bytes, ...]
+    final: bytes
+    number: int
+
+
+LOOK_ITEM = re.compile(rb"-|[dflo] \d{1,20} -?\d{1,20}")
+"""A look's item line: nothing there, or type, size and mtime in nanoseconds."""
+
+STEP_ITEM = re.compile(rb"moved|missing|exists|symlink")
+"""A replay's item line: how one step ended."""
+
+NO_ITEM = re.compile(rb"(?!)")
+"""Matches nothing: a ``hello`` has no item lines."""
+
+_FIRST_LINE = re.compile(rb"irsync-helper (\d{1,3}) (\d{1,3})\.(\d{1,3})")
+_FINAL_LINE = re.compile(rb"(ok|bad-request)|(failed|xdev|root) (\d{1,10})")
+
+_MAX_LINE = 64
+"""No line of a reply is longer; the longest is a look's item, under 50 bytes."""
+
+_STDERR_KEPT = 4096
+_SHOWN = 200
+"""How much of what the remote wrote is ever shown, after escaping."""
+
+_EXIT_WAIT = 10.0
+"""Seconds given to ssh to exit by itself once its output has ended."""
+
+_KILL_WAIT = 5.0
+"""Seconds given to ssh to end after SIGTERM, before SIGKILL."""
+
+
+class _Garbled(Exception):
+    """A line broke the grammar. ``args[0]`` is the line, or its first bytes."""
+
+
+class _Ended(Exception):
+    """The output ended before the final line.
+
+    ``args[0]`` is the part of a line that never finished, empty when the
+    output ended between lines.
+    """
+
+
+def _read_line(stream: IO[bytes]) -> bytes:
+    """Read one line of a reply, without its newline.
+
+    Raises:
+        _Ended: If the output has ended, or ends in the middle of a line;
+            ``args[0]`` holds the bytes of the line that never finished,
+            empty when the output ended between lines.
+        _Garbled: If the line is longer than any line of a reply.
+    """
+    raw = stream.readline(_MAX_LINE + 1)
+    if raw.endswith(b"\n"):
+        return raw[:-1]
+    if len(raw) > _MAX_LINE:
+        raise _Garbled(raw)
+    raise _Ended(raw)
+
+
+def read_reply(stream: IO[bytes], item: re.Pattern[bytes], max_items: int) -> Reply:
+    """Read a reply's item lines and its final line, checking each.
+
+    Reads no further than the first line that breaks the grammar, so a
+    remote cannot make irsync hold more than it asked for.
+
+    Args:
+        stream: The helper's output, after its first line.
+        item: What an item line of this request must match in full.
+        max_items: How many items were asked for.
+
+    Returns:
+        The reply.
+
+    Raises:
+        _Garbled: If a line is neither an item nor a final line, or there
+            are more items than were asked for.
+        _Ended: If the output ends before a final line.
+    """
+    items: list[bytes] = []
+    while True:
+        line = _read_line(stream)
+        final = _FINAL_LINE.fullmatch(line)
+        if final is not None:
+            word = final.group(1) or final.group(2)
+            return Reply(tuple(items), word, int(final.group(3) or 0))
+        if len(items) >= max_items or item.fullmatch(line) is None:
+            raise _Garbled(line)
+        items.append(line)
+
+
+def _shown(raw: bytes) -> str:
+    """Make bytes a remote wrote safe to print: decoded, cut short, escaped."""
+    return display_name(os.fsdecode(raw[:_SHOWN]))
+
+
+def _last_line(raw: bytes) -> str:
+    """Return the last non-empty line of what a remote wrote, safe to print."""
+    lines = [line for line in raw.splitlines() if line.strip()]
+    return _shown(lines[-1].strip()) if lines else ""
+
+
+def _feed(stream: IO[bytes], data: bytes) -> None:
+    """Write ``data`` and close; a remote that has stopped reading is not an error."""
+    with contextlib.suppress(OSError, ValueError):
+        stream.write(data)
+    with contextlib.suppress(OSError, ValueError):
+        stream.close()
+
+
+def _keep_tail(stream: IO[bytes], kept: bytearray) -> None:
+    """Read ``stream`` to its end, keeping only its last bytes in ``kept``."""
+    with contextlib.suppress(OSError, ValueError):
+        while chunk := stream.read(65536):
+            kept += chunk
+            del kept[:-_STDERR_KEPT]
+
+
+def _stop(proc: subprocess.Popen[bytes]) -> None:
+    """End ssh and whatever it started, if it is still running (as AD-16 does for rsync)."""
+    if proc.poll() is not None:
+        return
+    with contextlib.suppress(ProcessLookupError, OSError):
+        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+    try:
+        proc.wait(timeout=_KILL_WAIT)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(ProcessLookupError, OSError):
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=2)
+
+
+def call(
+    command: Sequence[str],
+    request: bytes,
+    *,
+    host: str,
+    item: re.Pattern[bytes] = NO_ITEM,
+    max_items: int = 0,
+) -> Reply:
+    """Run the helper once on the remote and return its reply, checked.
+
+    ssh is started in its own session, as rsync is (AD-16), and is ended
+    with everything it started whenever this function is left, however it
+    is left. A process in its own session has no terminal, so ssh cannot
+    ask for a passphrase or password there; rsync's ssh in a real run is in
+    the same position.
+
+    Args:
+        command: The ssh command, from :func:`helper_command`.
+        request: One request, from :func:`encode_request`.
+        host: The machine, for messages.
+        item: What an item line of the reply must match.
+        max_items: How many items the request asks for.
+
+    Returns:
+        The reply, when it ends with a final line and every line matched.
+        What ssh exits with afterwards no longer matters.
+
+    Raises:
+        Unreachable: If ssh exits with status 255, its own failure status,
+            before a whole reply arrived: it could not connect, or the
+            connection was lost.
+        HelperUnavailable: If nothing came back and the status is not 255
+            (no ``python3``, or a key that may only run rsync), or the
+            remote Python is older than the helper needs.
+        NotUnderstood: If what came back breaks the grammar, such as text
+            a remote shell prints at login.
+    """
+    proc = subprocess.Popen(  # noqa: S603 — an argument list built here, no shell
+        list(command),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    if proc.stdin is None or proc.stdout is None or proc.stderr is None:
+        raise RuntimeError("ssh was started without its pipes")
+    wrote = bytearray()
+    threads = [
+        threading.Thread(
+            target=_feed, args=(proc.stdin, program() + request), daemon=True
+        ),
+        threading.Thread(target=_keep_tail, args=(proc.stderr, wrote), daemon=True),
+    ]
+    came_back = False
+    try:
+        for thread in threads:
+            thread.start()
+        try:
+            line = _read_line(proc.stdout)
+            came_back = True
+            first = _FIRST_LINE.fullmatch(line)
+            if first is None or int(first.group(1)) != dest_helper.FORMAT:
+                raise _Garbled(line)
+            python = (int(first.group(2)), int(first.group(3)))
+            if python < dest_helper.MIN_PYTHON:
+                needed = dest_helper.MIN_PYTHON
+                raise HelperUnavailable(
+                    host,
+                    f"python3 there is {python[0]}.{python[1]}; "
+                    f"{needed[0]}.{needed[1]} or later is needed",
+                )
+            reply = read_reply(proc.stdout, item, max_items)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=_EXIT_WAIT)
+            return reply
+        except _Garbled as garbled:
+            raise NotUnderstood(host, f'got "{_shown(garbled.args[0])}"') from None
+        except _Ended as early:
+            came_back = came_back or bool(early.args[0])
+        # The output ended early. What ssh exits with says why: 255 is its
+        # own failure status, which the helper never uses.
+        try:
+            status: int | None = proc.wait(timeout=_EXIT_WAIT)
+        except subprocess.TimeoutExpired:
+            status = None
+        threads[1].join(timeout=5)
+        said = _last_line(bytes(wrote))
+        if status == 255:
+            raise Unreachable(host, said or "exit status 255")
+        if not came_back:
+            ended = "ssh did not exit" if status is None else f"exit status {status}"
+            raise HelperUnavailable(host, said or ended)
+        raise NotUnderstood(
+            host, "the reply ended early" + (f": {said}" if said else "")
+        )
+    finally:
+        _stop(proc)
+        for thread in threads:
+            thread.join(timeout=5)
+        for stream in (proc.stdout, proc.stderr):
+            with contextlib.suppress(OSError, ValueError):
+                stream.close()

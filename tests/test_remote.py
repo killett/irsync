@@ -1,0 +1,362 @@
+"""irsync.remote: the ssh command, the reply grammar, and what a broken remote gets."""
+
+import io
+import os
+import sys
+import time
+
+import pytest
+
+from irsync import remote
+from irsync.remote import (
+    LOOK_ITEM,
+    STEP_ITEM,
+    HelperUnavailable,
+    NotUnderstood,
+    Reply,
+    Unreachable,
+    helper_command,
+    read_reply,
+)
+
+from .conftest import HELPER_PYTHON
+
+_HELLO = remote.encode_request("hello", b"/backup")
+
+
+def _fake(code: str) -> list[str]:
+    """Return a command that plays ssh: a Python that does what ``code`` says."""
+    return [sys.executable, "-c", code]
+
+
+def _says(*lines: str, status: int = 0, stderr: str = "") -> list[str]:
+    """Return a command that prints ``lines``, writes ``stderr`` and exits with ``status``."""
+    return _fake(
+        "import sys\n"
+        f"sys.stdout.write({''.join(line + chr(10) for line in lines)!r})\n"
+        "sys.stdout.flush()\n"
+        f"sys.stderr.write({stderr!r})\n"
+        f"sys.exit({status})\n"
+    )
+
+
+class TestHelperCommand:
+    def test_it_is_ssh_with_the_users_options_then_the_fixed_command(self):
+        # Behavior: the user's port and key, the options that turn off the
+        # terminal and every forwarding, "--", the host, and the constant
+        # remote command as ONE argument.
+        # Bug caught: without "--" a host could be read as an option;
+        # an option such as StrictHostKeyChecking=no here would weaken
+        # every connection; splitting the remote command into several
+        # arguments would let the local side re-join it differently.
+        assert helper_command("u@nas", 2222, "/k/id") == [
+            "ssh",
+            "-p",
+            "2222",
+            "-i",
+            "/k/id",
+            "-T",
+            "-x",
+            "-a",
+            "-o",
+            "ClearAllForwardings=yes",
+            "--",
+            "u@nas",
+            remote.REMOTE_COMMAND,
+        ]
+
+
+class TestReadReply:
+    @pytest.mark.parametrize(
+        ("text", "item", "expected"),
+        [
+            (b"ok\n", LOOK_ITEM, Reply((), b"ok", 0)),
+            (
+                b"f 5 1700000000123456789\n-\nd 4096 -1\nl 3 0\no 0 7\nok\n",
+                LOOK_ITEM,
+                Reply(
+                    (
+                        b"f 5 1700000000123456789",
+                        b"-",
+                        b"d 4096 -1",
+                        b"l 3 0",
+                        b"o 0 7",
+                    ),
+                    b"ok",
+                    0,
+                ),
+            ),
+            (
+                b"moved\nmissing\nexists\nsymlink\nok\n",
+                STEP_ITEM,
+                Reply((b"moved", b"missing", b"exists", b"symlink"), b"ok", 0),
+            ),
+            (b"moved\nfailed 13\n", STEP_ITEM, Reply((b"moved",), b"failed", 13)),
+            (b"xdev 2\n", STEP_ITEM, Reply((), b"xdev", 2)),
+            (b"root 13\n", LOOK_ITEM, Reply((), b"root", 13)),
+            (b"bad-request\n", LOOK_ITEM, Reply((), b"bad-request", 0)),
+        ],
+    )
+    def test_every_line_of_the_grammar(self, text, item, expected):
+        # Behavior: item lines up to a final line; the final line's word
+        # and number.
+        # Bug caught: a parser that took "failed 13" for an item, or lost
+        # the number, would report a failed replay as done.
+        assert read_reply(io.BytesIO(text), item, 5) == expected
+
+    @pytest.mark.parametrize(
+        ("text", "item"),
+        [
+            (b"moved\n", LOOK_ITEM),
+            (b"f 5\nok\n", LOOK_ITEM),
+            (b"f 5 12 extra\nok\n", LOOK_ITEM),
+            (b"x 5 12\nok\n", LOOK_ITEM),
+            (b"f five 12\nok\n", LOOK_ITEM),
+            (b"-\n", STEP_ITEM),
+            (b"moved \nok\n", STEP_ITEM),
+            (b"MOVED\nok\n", STEP_ITEM),
+            (b"renamed /etc/passwd\nok\n", STEP_ITEM),
+            (b"failed\n", STEP_ITEM),
+            (b"failed -1\n", STEP_ITEM),
+            (b"ok 1\n", STEP_ITEM),
+            (b"\x1b[31mmoved\nok\n", STEP_ITEM),
+            (b"\n", STEP_ITEM),
+        ],
+        ids=repr,
+    )
+    def test_a_line_outside_the_grammar_is_refused(self, text, item):
+        # Behavior: anything that is not exactly an item of this request or
+        # a final line stops the reading.
+        # Bug caught: a lenient parser would let a remote put a path, text
+        # or terminal escapes into what irsync goes on to print.
+        with pytest.raises(remote._Garbled):
+            read_reply(io.BytesIO(text), item, 5)
+
+    def test_more_items_than_were_asked_for_are_refused(self):
+        # Bug caught: a remote could otherwise make irsync hold as many
+        # lines as it cares to send.
+        with pytest.raises(remote._Garbled):
+            read_reply(io.BytesIO(b"moved\nmoved\nmoved\nok\n"), STEP_ITEM, 2)
+
+    def test_a_line_longer_than_any_reply_line_is_refused_unread(self):
+        # Behavior: no more than 65 bytes of a line are ever read.
+        # Bug caught: readline() without a limit would read a gigabyte
+        # "line" into memory before looking at it.
+        stream = io.BytesIO(b"m" * 10_000 + b"\nok\n")
+
+        with pytest.raises(remote._Garbled):
+            read_reply(stream, STEP_ITEM, 5)
+        assert stream.tell() == 65
+
+    @pytest.mark.parametrize("text", [b"", b"moved\n", b"moved\nmo"])
+    def test_output_that_ends_before_the_final_line_is_not_a_reply(self, text):
+        # Bug caught: taking a reply cut off by a lost connection for a
+        # complete one would tally the steps that never ran as done.
+        with pytest.raises(remote._Ended):
+            read_reply(io.BytesIO(text), STEP_ITEM, 5)
+
+
+class TestCall:
+    def test_ssh_runs_in_a_session_of_its_own(self):
+        # Behavior: the command is started as the leader of a new session,
+        # as rsync is (AD-16), so that ending it ends everything it started
+        # and nothing else.
+        # Bug caught: started in irsync's own process group, the group kill
+        # that ends a stuck ssh would end irsync itself.
+        # Expected values: the fake answers "ok" only as a session leader.
+        leader = _fake(
+            "import os\n"
+            "print('irsync-helper 1 3.11')\n"
+            "print('ok' if os.getsid(0) == os.getpid() else 'bad-request')\n"
+        )
+
+        assert remote.call(leader, _HELLO, host="nas").final == b"ok"
+
+    def test_the_real_helper_answers(self, tmp_path):
+        # Behavior: the program and the request go in, a checked reply
+        # comes out. HELPER_PYTHON stands for the remote's python3.
+        (tmp_path / "a").write_bytes(b"12345")
+        request = remote.encode_request("look", bytes(tmp_path), [b"a", b"x"], [2])
+
+        reply = remote.call(
+            [HELPER_PYTHON, "-I", "-c", remote.LOADER],
+            request,
+            host="nas",
+            item=LOOK_ITEM,
+            max_items=2,
+        )
+
+        assert reply.final == b"ok"
+        assert reply.items[0].startswith(b"f 5 ") and reply.items[1] == b"-"
+
+    def test_no_python_on_the_remote(self):
+        # Behavior: nothing on standard output and a status other than 255
+        # means the helper could not run; the reason is the remote shell's
+        # own last line.
+        # Bug caught: reporting it as a lost connection would send the user
+        # to their network instead of to the missing interpreter.
+        command = _says(status=127, stderr="motd\nsh: 1: python3: not found\n")
+
+        with pytest.raises(HelperUnavailable) as excinfo:
+            remote.call(command, _HELLO, host="nas")
+
+        assert (excinfo.value.host, excinfo.value.reason) == (
+            "nas",
+            "sh: 1: python3: not found",
+        )
+
+    def test_nothing_at_all_names_the_exit_status(self):
+        # Bug caught: an empty reason, when a key restricted to rsync says
+        # nothing at all.
+        with pytest.raises(HelperUnavailable) as excinfo:
+            remote.call(_says(status=1), _HELLO, host="nas")
+
+        assert excinfo.value.reason == "exit status 1"
+
+    def test_a_python_too_old(self):
+        # Behavior: the first line names a Python older than 3.9.
+        # Expected values: what a real 3.6 answered on 2026-11-28.
+        with pytest.raises(HelperUnavailable) as excinfo:
+            remote.call(_says("irsync-helper 1 3.6", status=3), _HELLO, host="nas")
+
+        assert excinfo.value.reason == "python3 there is 3.6; 3.9 or later is needed"
+
+    @pytest.mark.parametrize("lines", [[], ["irsync-helper 1 3.11", "moved"]])
+    def test_ssh_failing_is_unreachable(self, lines):
+        # Behavior: status 255 is ssh's own, before a whole reply: it could
+        # not connect, or the connection was lost part-way.
+        # Bug caught: calling a lost connection "the helper cannot run"
+        # would offer --no-remote-helper for a network fault.
+        command = _says(
+            *lines, status=255, stderr="ssh: connect to host nas: Connection refused\n"
+        )
+
+        with pytest.raises(Unreachable) as excinfo:
+            remote.call(command, _HELLO, host="nas", item=STEP_ITEM, max_items=2)
+
+        assert excinfo.value.reason == "ssh: connect to host nas: Connection refused"
+
+    def test_a_whole_reply_counts_whatever_ssh_exits_with_afterwards(self):
+        # Bug caught: discarding a complete reply because the connection
+        # dropped during teardown would report a finished replay as lost.
+        command = _says("irsync-helper 1 3.11", "moved", "ok", status=255)
+
+        reply = remote.call(command, _HELLO, host="nas", item=STEP_ITEM, max_items=1)
+
+        assert reply == Reply((b"moved",), b"ok", 0)
+
+    def test_text_before_the_first_line_is_not_understood_and_is_escaped(self):
+        # Behavior: a remote shell that prints at login is reported with
+        # what it printed, escaped.
+        # Bug caught: skipping lines until one fits would let a remote hide
+        # anything in front; printing them raw would let it restyle the
+        # terminal.
+        command = _says("Welcome to \x1b[31mnas", "irsync-helper 1 3.11", "ok")
+
+        with pytest.raises(NotUnderstood) as excinfo:
+            remote.call(command, _HELLO, host="nas")
+
+        assert excinfo.value.reason == 'got "Welcome to \\x1b[31mnas"'
+
+    def test_a_reply_that_ends_early_without_ssh_failing(self):
+        # Behavior: the helper died part-way (status 1, not 255): the reply
+        # is not understood, and the remote's last error line is shown.
+        command = _says(
+            "irsync-helper 1 3.11",
+            "moved",
+            status=1,
+            stderr="Traceback (most recent call last):\nValueError: boom\n",
+        )
+
+        with pytest.raises(NotUnderstood) as excinfo:
+            remote.call(command, _HELLO, host="nas", item=STEP_ITEM, max_items=2)
+
+        assert excinfo.value.reason == "the reply ended early: ValueError: boom"
+
+    def test_output_that_ends_inside_its_first_line_is_not_understood(self):
+        # Behavior: output that stops part-way through its first line, with
+        # a status other than 255, is a reply that ended early: something
+        # did come back, so this is not "the helper cannot run".
+        # Bug caught: counting only whole lines as output reports a remote
+        # that printed something and stopped as having no helper, and
+        # offers --no-remote-helper for it.
+        # Expected values: NotUnderstood with "the reply ended early", and
+        # nothing after it, since the remote wrote no error line.
+        command = _fake(
+            "import sys\n"
+            "sys.stdout.write('irsync-hel')\n"
+            "sys.stdout.flush()\n"
+            "sys.exit(1)\n"
+        )
+
+        with pytest.raises(NotUnderstood) as excinfo:
+            remote.call(command, _HELLO, host="nas")
+
+        assert (excinfo.value.host, excinfo.value.reason) == (
+            "nas",
+            "the reply ended early",
+        )
+
+    def test_another_format_version_is_not_understood(self):
+        # Bug caught: reading a reply in a format this irsync does not know.
+        with pytest.raises(NotUnderstood):
+            remote.call(_says("irsync-helper 2 3.11", "ok"), _HELLO, host="nas")
+
+    def test_a_remote_that_never_stops_talking_is_cut_off(self):
+        # Behavior: once a line breaks the grammar irsync stops reading and
+        # ends ssh; it does not wait for the remote to finish.
+        # Bug caught: waiting for the process, or reading to the end, hangs
+        # the backup on a remote that writes forever.
+        # Expected values: well under the 10 s an orderly exit is given.
+        endless = _fake("import sys\nwhile True:\n    sys.stdout.write('x' * 4096)\n")
+        started = time.monotonic()
+
+        with pytest.raises(NotUnderstood) as excinfo:
+            remote.call(endless, _HELLO, host="nas")
+
+        assert time.monotonic() - started < 5
+        assert excinfo.value.reason == f'got "{"x" * 65}"'
+
+    def test_a_remote_that_does_not_read_a_large_request(self):
+        # Behavior: a remote that exits without reading does not make
+        # irsync fail on its own write, or wait on it.
+        # Bug caught: BrokenPipeError out of the writer, or a deadlock
+        # between writing the request and reading the reply.
+        # Expected values: a 2 MB request, more than any pipe buffers.
+        request = remote.encode_request("look", b"/r", [b"p" * 100] * 20_000, [20_000])
+
+        with pytest.raises(HelperUnavailable) as excinfo:
+            remote.call(_says(status=127), request, host="nas")
+
+        assert excinfo.value.reason == "exit status 127"
+
+    def test_a_remote_that_goes_quiet_without_exiting_is_ended(
+        self, tmp_path, monkeypatch
+    ):
+        # Behavior: when the output ends but ssh does not exit, irsync
+        # waits a bounded time, reports that, and ends the process even if
+        # it ignores the polite signal.
+        # Bug caught: waiting for ever on a remote that closed its output
+        # and hung; or leaving such an ssh behind when the run moves on.
+        # Expected values: the waits are shortened for the test; the fake
+        # records its pid, which must be gone afterwards.
+        monkeypatch.setattr(remote, "_EXIT_WAIT", 0.3)
+        monkeypatch.setattr(remote, "_KILL_WAIT", 0.3)
+        pidfile = tmp_path / "pid"
+        stubborn = _fake(
+            "import os, signal, time\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            f"open({str(pidfile)!r}, 'w').write(str(os.getpid()))\n"
+            "os.close(1)\n"
+            "os.close(2)\n"
+            "time.sleep(60)\n"
+        )
+        started = time.monotonic()
+
+        with pytest.raises(HelperUnavailable) as excinfo:
+            remote.call(stubborn, _HELLO, host="nas")
+
+        assert excinfo.value.reason == "ssh did not exit"
+        assert time.monotonic() - started < 10
+        with pytest.raises(ProcessLookupError):
+            os.kill(int(pidfile.read_text()), 0)

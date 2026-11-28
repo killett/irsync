@@ -2,14 +2,24 @@
 
 from __future__ import annotations
 
+import errno
 import os
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol, cast
 
-from irsync import dest_helper
-from irsync.replay import ReplayResult, apply_moves
+from irsync import dest_helper, remote
+from irsync.paths import split_remote
+from irsync.replay import (
+    CrossDeviceMoveError,
+    ReplayResult,
+    apply_moves,
+    os_error,
+    plan_replay,
+    tally,
+)
 from irsync.snapshot import RowType
 
 
@@ -50,10 +60,24 @@ class Seen:
 class Destination(Protocol):
     """A backup destination irsync can examine and rename entries on.
 
-    The local filesystem implements it today (:class:`LocalDestination`). A
-    remote destination has no implementation yet, so the orchestrator holds
-    ``None`` for one and neither looks nor replays there.
+    :class:`LocalDestination` implements it on a local filesystem and
+    :class:`RemoteDestination` over ssh. Both run the same code,
+    :mod:`irsync.dest_helper`, so the same rules hold on either. The
+    orchestrator holds ``None`` only for a remote destination it was told
+    not to run the helper on (``--no-remote-helper``).
     """
+
+    def ready(self) -> None:
+        """Make sure the destination can be looked at and renamed on.
+
+        Called before the preview when the diff has moves, so that a move
+        is listed only where it can be replayed.
+
+        Raises:
+            RemoteFailure: If a remote destination cannot run the helper,
+                cannot be reached, or does not answer as the helper does.
+        """
+        ...
 
     def look(self, paths: Iterable[str]) -> dict[str, Seen | None]:
         """Report what the destination holds at each path.
@@ -110,6 +134,9 @@ class LocalDestination:
     def __init__(self, root: Path) -> None:
         """Remember the destination root; nothing is read until asked."""
         self._root = root
+
+    def ready(self) -> None:
+        """Do nothing: a local destination has nothing to start."""
 
     def look(self, paths: Iterable[str]) -> dict[str, Seen | None]:
         """Report what the destination holds at each path, by ``lstat``.
@@ -177,3 +204,209 @@ class LocalDestination:
         return apply_moves(
             dir_moves=dir_moves, file_moves=file_moves, dest_root=self._root
         )
+
+
+def _why_no_helper(spec: str, path: str) -> str | None:
+    """Say why the helper cannot serve this remote endpoint, or None if it can.
+
+    Args:
+        spec: The endpoint as the user gave it.
+        path: Its path part, after the first colon.
+    """
+    if spec[:8].lower() == "rsync://" or path.startswith(":"):
+        return "an rsync daemon destination has no shell to run it in"
+    if path.startswith("~") and path != "~" and not path.startswith("~/"):
+        return "its path begins with ~name, which the helper does not resolve"
+    return None
+
+
+class RemoteDestination:
+    """A destination reached over ssh, ``[user@]host:path``.
+
+    Each call that needs the remote starts ssh once, sends the helper and
+    one request, and checks the reply (:mod:`irsync.remote`). Nothing is
+    started until a call needs it, and a call with nothing to ask or to
+    rename starts nothing.
+    """
+
+    def __init__(
+        self,
+        spec: str,
+        *,
+        ssh_port: int | None = None,
+        ssh_key: str | Path | None = None,
+    ) -> None:
+        """Remember the endpoint and how to reach it; nothing is started.
+
+        Args:
+            spec: The endpoint, ``[user@]host:path``, already through
+                :func:`~irsync.paths.check_remote`.
+            ssh_port: The ssh port the user chose, or None.
+            ssh_key: The ssh identity file the user chose, or None.
+        """
+        self._host, path = split_remote(spec)
+        self._where = spec.rstrip("/") or spec
+        self._root = os.fsencode(path)
+        self._command = remote.helper_command(self._host, ssh_port, ssh_key)
+        self._no_helper = _why_no_helper(spec, path)
+        self._answered = False
+
+    def _call(
+        self,
+        op: str,
+        strings: list[bytes],
+        counts: list[int],
+        item: re.Pattern[bytes] = remote.NO_ITEM,
+        max_items: int = 0,
+    ) -> remote.Reply:
+        """Send one request and return the checked reply.
+
+        Raises:
+            RemoteFailure: See :func:`irsync.remote.call`. Also
+                :class:`~irsync.remote.HelperUnavailable`, before anything
+                is started, for an endpoint the helper cannot serve.
+            RuntimeError: If the helper refused the request as malformed,
+                which only a bug in irsync can cause.
+        """
+        if self._no_helper is not None:
+            raise remote.HelperUnavailable(self._host, self._no_helper)
+        request = remote.encode_request(op, self._root, strings, counts)
+        reply = remote.call(
+            self._command, request, host=self._host, item=item, max_items=max_items
+        )
+        if reply.final == b"bad-request":
+            raise RuntimeError(
+                f"irsync's helper on {self._host} refused the {op} request as "
+                "malformed; this is a bug in irsync"
+            )
+        self._answered = True
+        return reply
+
+    def _unexpected(self, reply: remote.Reply) -> remote.NotUnderstood:
+        """Build the error for a reply that is well-formed but answers another question."""
+        final = reply.final.decode("ascii")
+        return remote.NotUnderstood(
+            self._host, f'got "{final}" after {len(reply.items)} item(s)'
+        )
+
+    def ready(self) -> None:
+        """Make sure the helper runs on the remote, with one ``hello`` if nothing proved it yet.
+
+        Raises:
+            RemoteFailure: If it cannot run, the remote cannot be reached,
+                or the reply is not the helper's.
+        """
+        if self._answered:
+            return
+        reply = self._call("hello", [], [])
+        if reply.final != b"ok":
+            raise self._unexpected(reply)
+
+    def look(self, paths: Iterable[str]) -> dict[str, Seen | None]:
+        """Report what the remote holds at each path, in one round trip.
+
+        The answers are :meth:`LocalDestination.look`'s: the same code
+        produces them on the remote.
+
+        Args:
+            paths: POSIX paths relative to the destination root.
+
+        Returns:
+            One entry per distinct path: what is there, or None.
+
+        Raises:
+            DestinationUnreadable: If a path, or the root, cannot be
+                examined for a reason other than its absence.
+            RemoteFailure: If the helper cannot run, the remote cannot be
+                reached, or the reply is not the helper's.
+        """
+        wanted = sorted(set(paths))
+        if not wanted:
+            return {}
+        reply = self._call(
+            "look",
+            [os.fsencode(p) for p in wanted],
+            [len(wanted)],
+            item=remote.LOOK_ITEM,
+            max_items=len(wanted),
+        )
+        answered = len(reply.items)
+        if reply.final == b"ok" and answered == len(wanted):
+            return {
+                path: _seen_line(line)
+                for path, line in zip(wanted, reply.items, strict=True)
+            }
+        if reply.final == b"failed" and answered < len(wanted):
+            raise DestinationUnreadable(
+                f"{self._where}/{wanted[answered]}", os.strerror(reply.number)
+            )
+        if reply.final == b"root" and not answered:
+            raise DestinationUnreadable(self._where, os.strerror(reply.number))
+        raise self._unexpected(reply)
+
+    def replay(
+        self,
+        *,
+        dir_moves: list[tuple[str, str]],
+        file_moves: list[tuple[str, str]],
+    ) -> ReplayResult:
+        """Rename entries on the remote, in one round trip.
+
+        The plan is :func:`~irsync.replay.plan_replay`'s, the one a local
+        destination carries out, and the same code carries it out on the
+        remote.
+
+        Args:
+            dir_moves: ``(old, new)`` directory pairs.
+            file_moves: ``(old, new)`` file pairs.
+
+        Returns:
+            Counts of what was moved and skipped.
+
+        Raises:
+            CrossDeviceMoveError: If a planned move would cross filesystems
+                on the remote; nothing was renamed.
+            OSError: If a rename fails for another reason; it names the
+                path. The renames before it were made and stay.
+            RemoteFailure: If the helper cannot run, the remote cannot be
+                reached, or the reply is not the helper's. Renames may have
+                been made; the next run skips them.
+        """
+        plan = plan_replay(dir_moves, file_moves)
+        if not plan.steps:
+            return ReplayResult(dirs_moved=0, files_moved=0, skipped=0)
+        strings = [os.fsencode(p) for p in plan.checks]
+        strings += [os.fsencode(p) for step in plan.steps for p in step]
+        reply = self._call(
+            "replay",
+            strings,
+            [len(plan.checks), len(plan.steps)],
+            item=remote.STEP_ITEM,
+            max_items=len(plan.steps),
+        )
+        done = len(reply.items)
+        if reply.final == b"ok" and done == len(plan.steps):
+            outcomes = [line.decode("ascii") for line in reply.items]
+            return tally(plan, outcomes, self._where)
+        if reply.final == b"xdev" and not done and reply.number < len(plan.checks):
+            raise CrossDeviceMoveError(
+                errno.EXDEV,
+                f"path {self._where}/{plan.checks[reply.number]} is on a "
+                f"different filesystem than {self._where}",
+            )
+        if reply.final == b"failed" and done < len(plan.steps):
+            failed = OSError(reply.number, os.strerror(reply.number))
+            raise os_error(failed, f"{self._where}/{plan.steps[done][0]}")
+        if reply.final == b"root" and not done:
+            raise os_error(
+                OSError(reply.number, os.strerror(reply.number)), self._where
+            )
+        raise self._unexpected(reply)
+
+
+def _seen_line(line: bytes) -> Seen | None:
+    """Turn a look's item line, already checked against the grammar, into a :class:`Seen`."""
+    if line == b"-":
+        return None
+    kind, size, mtime_ns = line.decode("ascii").split(" ")
+    return Seen(type=cast(RowType, kind), size=int(size), mtime_ns=int(mtime_ns))

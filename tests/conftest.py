@@ -204,7 +204,9 @@ def inode_for(path: Path) -> int:
 
 _STAND_IN_SSH = """#!/bin/sh
 # Stand-in for ssh in tests: drop the options and the host name, then run
-# the remote command on this machine through a shell, as sshd would.
+# the remote command on this machine through a shell, as sshd would. With
+# IRSYNC_TEST_SSH_LOG set, each call is recorded there first, one line each.
+if [ -n "$IRSYNC_TEST_SSH_LOG" ]; then echo "$*" >> "$IRSYNC_TEST_SSH_LOG"; fi
 while [ $# -gt 0 ]; do
   case "$1" in
     -p|-i|-l|-o) shift 2 ;;
@@ -216,6 +218,23 @@ exec sh -c "$*"
 """
 
 
+REMOTE_BIN = "stand-in-bin"
+"""The directory, under a test's ``tmp_path``, that plays the remote's ``PATH``."""
+
+
+def remote_python(tmp_path: Path, body: str) -> None:
+    """Make the stand-in remote's ``python3`` a shell script with this body.
+
+    Args:
+        tmp_path: The test's ``tmp_path``, which holds the stand-in ``PATH``.
+        body: Shell commands; for example ``exit 127`` after a message on
+            standard error plays a remote that has no ``python3``.
+    """
+    python3 = tmp_path / REMOTE_BIN / "python3"
+    python3.write_text(f"#!/bin/sh\n{body}\n")
+    python3.chmod(0o755)
+
+
 @pytest.fixture
 def remote_host(tmp_path, monkeypatch):
     """Make ``<host>:/path`` reach this machine, and return the host name.
@@ -223,14 +242,17 @@ def remote_host(tmp_path, monkeypatch):
     Puts a stand-in ``ssh`` first on ``PATH``, so rsync treats the
     destination as remote while the "remote" rsync runs locally. irsync sees
     a remote destination (a string, never a ``Path``), which is the code
-    path under test. Skips when this rsync cannot be driven that way, rather
-    than failing for a reason that has nothing to do with irsync.
+    path under test. The "remote" also has a ``python3``, which is
+    ``HELPER_PYTHON``, for irsync's helper; :func:`remote_python` replaces
+    it. Skips when this rsync cannot be driven that way, rather than
+    failing for a reason that has nothing to do with irsync.
     """
-    bindir = tmp_path / "stand-in-bin"
+    bindir = tmp_path / REMOTE_BIN
     bindir.mkdir()
     ssh = bindir / "ssh"
     ssh.write_text(_STAND_IN_SSH)
     ssh.chmod(0o755)
+    remote_python(tmp_path, f'exec "{HELPER_PYTHON}" "$@"')
     monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
     probe_src = tmp_path / "ssh-probe-src"
     probe_src.mkdir()
@@ -248,3 +270,24 @@ def remote_host(tmp_path, monkeypatch):
             f"{result.stderr.strip()}"
         )
     return "standin"
+
+
+@pytest.fixture
+def ssh_calls(remote_host, tmp_path, monkeypatch):
+    """Return a function that lists what the stand-in ssh has been asked to run.
+
+    Each call is ``"helper"`` (irsync's remote command) or ``"rsync"``, in
+    order. The probe ``remote_host`` makes is not counted.
+    """
+    log = tmp_path / "ssh-calls.log"
+    monkeypatch.setenv("IRSYNC_TEST_SSH_LOG", str(log))
+
+    def calls() -> list[str]:
+        if not log.exists():
+            return []
+        return [
+            "helper" if "python3 -I -c" in line else "rsync"
+            for line in log.read_text().splitlines()
+        ]
+
+    return calls

@@ -6,8 +6,16 @@ from pathlib import Path
 import pytest
 
 from irsync import dest_helper
-from irsync.destination import DestinationUnreadable, LocalDestination, Seen
-from irsync.replay import ReplayResult
+from irsync.destination import (
+    DestinationUnreadable,
+    LocalDestination,
+    RemoteDestination,
+    Seen,
+)
+from irsync.remote import HelperUnavailable, NotUnderstood, Reply
+from irsync.replay import CrossDeviceMoveError, ReplayResult
+
+from .conftest import remote_python, tree_signature
 
 _T = 1_700_000_000_123_456_789
 
@@ -229,3 +237,303 @@ class TestReplay:
         assert result == ReplayResult(dirs_moved=0, files_moved=1, skipped=0)
         assert (tmp_path / "new" / "f.bin").read_bytes() == b"payload"
         assert not (tmp_path / "old" / "f.bin").exists()
+
+
+def _both_trees(tmp_path: Path) -> tuple[Path, Path]:
+    """Create two identical backups, one to be used locally and one "remotely"."""
+    roots = tmp_path / "local", tmp_path / "remote"
+    for root in roots:
+        _file(root / "old" / "f.bin", b"payload")
+        _file(root / "a" / "movie.mkv", b"12345")
+        _file(root / "taken", b"kept")
+        (root / "b").mkdir()
+        os.symlink("a", root / "link")
+    return roots
+
+
+class TestRemoteDestination:
+    """Through the stand-in ssh: the helper really runs, as a remote would run it."""
+
+    def test_look_answers_as_a_local_destination_does(self, tmp_path, remote_host):
+        # Behavior: the same paths get the same answers from a remote
+        # destination as from a local one looking at the same tree.
+        # Bug caught: a size and mtime swapped on the way back, or answers
+        # attached to the wrong paths, would make irsync describe a remote
+        # backup wrongly while every local test passes.
+        # Expected values: the 5-byte file and the mtime set by hand; a
+        # path behind the symlinked folder is absent.
+        _local, far = _both_trees(tmp_path)
+        paths = ["a/movie.mkv", "old", "link", "link/movie.mkv", "nope", "taken"]
+
+        seen = RemoteDestination(f"{remote_host}:{far}").look(reversed(paths))
+
+        assert seen == LocalDestination(far).look(paths)
+        assert seen["a/movie.mkv"] == Seen(type="f", size=5, mtime_ns=_T)
+        assert seen["link/movie.mkv"] is None and seen["nope"] is None
+        assert seen["link"] is not None and seen["link"].type == "l"
+
+    def test_replay_does_what_a_local_destination_does(self, tmp_path, remote_host):
+        # Behavior: the same moves give the same counts and the same tree,
+        # with the same inode kept (a rename, not a copy).
+        # Bug caught: the check paths sent where the steps belong (the file
+        # in the renamed folder would then be looked for at its old path
+        # and skipped), steps sent out of order, or old and new swapped.
+        # Expected values: one directory rename, two file renames (one of
+        # them inside the renamed folder), and one skipped (its target is
+        # taken).
+        local, far = _both_trees(tmp_path)
+        inode = (far / "a" / "movie.mkv").stat().st_ino
+        moves = dict(
+            dir_moves=[("old", "new")],
+            file_moves=[
+                ("a/movie.mkv", "b/movie.mkv"),
+                ("old/f.bin", "new/g.bin"),
+                ("link", "taken"),
+            ],
+        )
+
+        result = RemoteDestination(f"{remote_host}:{far}").replay(**moves)
+
+        assert result == LocalDestination(local).replay(**moves)
+        assert result == ReplayResult(dirs_moved=1, files_moved=2, skipped=1)
+        assert (far / "new" / "g.bin").read_bytes() == b"payload"
+        assert tree_signature(far) == tree_signature(local)
+        assert (far / "b" / "movie.mkv").stat().st_ino == inode
+
+    def test_a_relative_destination_is_where_the_remote_command_starts(
+        self, tmp_path, remote_host, monkeypatch
+    ):
+        # Behavior: host:backups/x is looked at relative to the directory
+        # the remote command starts in, where rsync writes it.
+        # Bug caught: sending an absolute path made up locally would look
+        # at a path that means something else on the remote.
+        _file(tmp_path / "login" / "backups" / "x" / "f.bin", b"12345")
+        monkeypatch.chdir(tmp_path / "login")
+
+        seen = RemoteDestination(f"{remote_host}:backups/x").look(["f.bin"])
+
+        assert seen == {"f.bin": Seen(type="f", size=5, mtime_ns=_T)}
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+    def test_a_folder_that_cannot_be_read_names_the_remote_path(
+        self, tmp_path, remote_host
+    ):
+        # Behavior: the failure names the path as the user would type it,
+        # host and all, with the reason worded locally from its number.
+        # Bug caught: a wrong position would name another path; a reason
+        # taken from the remote's own text could carry anything.
+        _file(tmp_path / "far" / "a.txt")
+        locked = tmp_path / "far" / "locked"
+        _file(locked / "f.bin")
+        locked.chmod(0)
+        try:
+            with pytest.raises(DestinationUnreadable) as excinfo:
+                RemoteDestination(f"{remote_host}:{tmp_path / 'far'}/").look(
+                    ["locked/f.bin", "a.txt"]
+                )
+        finally:
+            locked.chmod(0o755)
+
+        assert excinfo.value.path == f"{remote_host}:{tmp_path / 'far'}/locked/f.bin"
+        assert excinfo.value.reason == "Permission denied"
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+    def test_a_root_that_cannot_be_opened_is_unreadable_not_empty(
+        self, tmp_path, remote_host
+    ):
+        # Behavior: a root that exists but cannot be opened fails the look,
+        # naming the destination.
+        # Bug caught: answering "absent" for every path under it would list
+        # a whole remote backup as created.
+        (tmp_path / "locked" / "root").mkdir(parents=True)
+        (tmp_path / "locked").chmod(0)
+        spec = f"{remote_host}:{tmp_path / 'locked' / 'root'}"
+        try:
+            with pytest.raises(DestinationUnreadable) as excinfo:
+                RemoteDestination(spec).look(["a"])
+        finally:
+            (tmp_path / "locked").chmod(0o755)
+
+        assert (excinfo.value.path, excinfo.value.reason) == (spec, "Permission denied")
+
+    def test_nothing_to_ask_or_rename_starts_no_ssh(
+        self, tmp_path, remote_host, ssh_calls
+    ):
+        # Behavior: no paths and no moves mean no connection.
+        # Bug caught: connecting first would contact the remote on a run
+        # that has nothing to do there (AD-2).
+        far = RemoteDestination(f"{remote_host}:{tmp_path}")
+
+        assert far.look([]) == {}
+        assert far.replay(dir_moves=[], file_moves=[]) == ReplayResult(0, 0, 0)
+        assert ssh_calls() == []
+
+    def test_ready_connects_once_and_not_at_all_after_a_look(
+        self, tmp_path, remote_host, ssh_calls
+    ):
+        # Behavior: ready() proves the helper runs with one connection, and
+        # needs none when a look has already proved it.
+        # Bug caught: a hello on every call doubles the connections of
+        # every run that looks and then replays.
+        first = RemoteDestination(f"{remote_host}:{tmp_path}")
+        first.ready()
+        first.ready()
+        assert ssh_calls() == ["helper"]
+
+        second = RemoteDestination(f"{remote_host}:{tmp_path}")
+        second.look(["a"])
+        second.ready()
+        assert ssh_calls() == ["helper", "helper"]
+
+    def test_a_remote_without_python_is_not_ready(self, tmp_path, remote_host):
+        # Behavior: when the remote shell cannot find python3, every use of
+        # the destination says the helper cannot run, with the shell's
+        # words.
+        remote_python(tmp_path, 'echo "sh: 1: python3: not found" >&2; exit 127')
+        far = RemoteDestination(f"{remote_host}:{tmp_path}")
+
+        for use in (far.ready, lambda: far.look(["a"])):
+            with pytest.raises(HelperUnavailable) as excinfo:
+                use()
+            assert excinfo.value.reason == "sh: 1: python3: not found"
+            assert excinfo.value.host == remote_host
+
+    @pytest.mark.parametrize(
+        ("spec", "reason"),
+        [
+            ("nas::module/x", "an rsync daemon destination has no shell to run it in"),
+            ("rsync://nas/module/x", "an rsync daemon destination has no shell"),
+            ("RSYNC://nas/module/x", "an rsync daemon destination has no shell"),
+            ("nas:~other/x", "its path begins with ~name"),
+        ],
+    )
+    def test_an_endpoint_the_helper_cannot_serve_starts_no_ssh(
+        self, remote_host, ssh_calls, spec, reason
+    ):
+        # Behavior: a daemon destination has no shell, and "~name" is not a
+        # path the helper resolves: both fail like a helper that cannot
+        # run, without a connection.
+        # Bug caught: opening "~other/x" as a folder named "~other" would
+        # rename in a tree rsync never syncs.
+        far = RemoteDestination(spec)
+
+        for use in (far.ready, lambda: far.look(["a"])):
+            with pytest.raises(HelperUnavailable) as excinfo:
+                use()
+            assert reason in excinfo.value.reason
+        assert ssh_calls() == []
+
+    @pytest.mark.parametrize("spec", ["nas:~", "nas:~/x", "nas:/x", "nas:x/~y"])
+    def test_a_tilde_that_means_home_or_is_just_a_name_is_served(self, spec):
+        # Bug caught: refusing every "~" would refuse host:~/backup, the
+        # commonest way to write a remote path.
+        assert RemoteDestination(spec)._no_helper is None
+
+
+class TestRemoteRepliesMappedToWhatLocalRaises:
+    """What only a crafted reply can produce: no test can mount a second filesystem."""
+
+    @staticmethod
+    def _answering(monkeypatch, reply):
+        monkeypatch.setattr("irsync.remote.call", lambda *_args, **_kwargs: reply)
+        return RemoteDestination("nas:/backup/")
+
+    def test_xdev_is_a_cross_device_refusal_naming_the_checked_path(self, monkeypatch):
+        # Behavior: "xdev 2" is the CrossDeviceMoveError a local replay
+        # raises, for the third path that was checked.
+        # Bug caught: indexing the steps instead of the check paths names
+        # the wrong file.
+        # Expected values: checks are a, b, c, d; index 2 is c.
+        far = self._answering(monkeypatch, Reply((), b"xdev", 2))
+
+        with pytest.raises(CrossDeviceMoveError) as excinfo:
+            far.replay(dir_moves=[], file_moves=[("a", "b"), ("c", "d")])
+
+        assert "path nas:/backup/c is on a different filesystem" in str(excinfo.value)
+
+    def test_failed_is_the_oserror_of_that_number_at_the_step_that_did_not_run(
+        self, monkeypatch
+    ):
+        # Behavior: "failed 13" after one outcome is a PermissionError
+        # naming the second step's old path.
+        # Bug caught: naming the first step, which was carried out.
+        far = self._answering(monkeypatch, Reply((b"moved",), b"failed", 13))
+
+        with pytest.raises(PermissionError) as excinfo:
+            far.replay(dir_moves=[], file_moves=[("a", "b"), ("c", "d")])
+
+        assert excinfo.value.filename == "nas:/backup/c"
+
+    @pytest.mark.parametrize(
+        "reply",
+        [
+            Reply((b"moved",), b"ok", 0),
+            Reply((b"moved", b"moved"), b"failed", 13),
+            Reply((b"moved",), b"xdev", 0),
+            Reply((), b"xdev", 9),
+            Reply((b"moved",), b"root", 13),
+        ],
+        ids=repr,
+    )
+    def test_a_well_formed_reply_that_cannot_be_the_answer_is_not_understood(
+        self, monkeypatch, reply
+    ):
+        # Behavior: "ok" with fewer outcomes than steps, a failure after
+        # every step ran, an "xdev" after a step or for a path that was
+        # not sent, and a "root" after an item cannot be answers to this
+        # request.
+        # Bug caught: tallying one outcome for two steps would report a
+        # replay as done with a rename missing.
+        far = self._answering(monkeypatch, reply)
+
+        with pytest.raises(NotUnderstood):
+            far.replay(dir_moves=[], file_moves=[("a", "b"), ("c", "d")])
+
+    def test_a_root_that_cannot_be_opened_fails_a_replay_naming_it(self, monkeypatch):
+        # Behavior: "root 13" before any step is a PermissionError that
+        # names the destination.
+        far = self._answering(monkeypatch, Reply((), b"root", 13))
+
+        with pytest.raises(PermissionError) as excinfo:
+            far.replay(dir_moves=[], file_moves=[("a", "b")])
+
+        assert excinfo.value.filename == "nas:/backup"
+
+    @pytest.mark.parametrize(
+        "reply",
+        [
+            Reply((b"-",), b"ok", 0),
+            Reply((b"-", b"-"), b"failed", 13),
+            Reply((b"-",), b"root", 13),
+            Reply((), b"xdev", 0),
+        ],
+        ids=repr,
+    )
+    def test_a_look_reply_that_cannot_be_the_answer_is_not_understood(
+        self, monkeypatch, reply
+    ):
+        # Behavior: "ok" with fewer answers than paths, a failure after
+        # every path was answered, a "root" after an answer, and an "xdev"
+        # cannot answer a look for two paths.
+        # Bug caught: pairing one answer with two paths would leave the
+        # second path out of what the backup is said to hold.
+        far = self._answering(monkeypatch, reply)
+
+        with pytest.raises(NotUnderstood):
+            far.look(["a", "b"])
+
+    def test_a_hello_answered_with_anything_but_ok_is_not_ready(self, monkeypatch):
+        # Bug caught: taking any well-formed reply for "ready" would list
+        # moves for a remote that reported its root unusable.
+        far = self._answering(monkeypatch, Reply((), b"root", 13))
+
+        with pytest.raises(NotUnderstood):
+            far.ready()
+
+    def test_a_refused_request_is_a_bug_in_irsync(self, monkeypatch):
+        # Bug caught: treating "bad-request" as a remote fault would hide a
+        # bug in what irsync sends.
+        far = self._answering(monkeypatch, Reply((), b"bad-request", 0))
+
+        with pytest.raises(RuntimeError, match="bug in irsync"):
+            far.look(["a"])
