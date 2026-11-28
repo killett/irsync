@@ -36,3 +36,31 @@ jobs:
       - run: python -m pip install --upgrade pip
       - run: pip install .[dev]
       - run: pytest
+
+  # irsync needs Python 3.12, but the helper it sends to a remote backup must
+  # run on whatever python3 that machine has, down to 3.9
+  # (irsync.dest_helper.MIN_PYTHON). Here the suite runs as usual and a 3.9
+  # plays the remote's python3 wherever a test runs the helper as a remote
+  # would (tests/conftest.py, HELPER_PYTHON).
+  helper-floor:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        id: floor
+        with:
+          python-version: "3.9"
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - run: python -m pip install --upgrade pip
+      - run: pip install .[dev]
+      # An empty or wrong path would fall back to the suite's own interpreter
+      # and prove nothing, so fail here unless it really is a 3.9.
+      - name: Check that the helper's interpreter is Python 3.9
+        run: test "$("$IRSYNC_TEST_HELPER_PYTHON" -c 'import sys; print("%d.%d" % sys.version_info[:2])')" = "3.9"
+        env:
+          IRSYNC_TEST_HELPER_PYTHON: ${{ steps.floor.outputs.python-path }}
+      - run: pytest
+        env:
+          IRSYNC_TEST_HELPER_PYTHON: ${{ steps.floor.outputs.python-path }}
