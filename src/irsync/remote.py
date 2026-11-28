@@ -194,7 +194,7 @@ NO_ITEM = re.compile(rb"(?!)")
 """Matches nothing: a ``hello`` has no item lines."""
 
 _FIRST_LINE = re.compile(rb"irsync-helper (\d{1,3}) (\d{1,3})\.(\d{1,3})")
-_FINAL_LINE = re.compile(rb"(ok|bad-request)|(failed|xdev|root) (\d{1,10})")
+_FINAL_LINE = re.compile(rb"(ok|bad-request)|(failed|xdev|root) (\d{1,9})")
 
 _MAX_LINE = 64
 """No line of a reply is longer; the longest is a look's item, under 50 bytes."""
@@ -215,20 +215,14 @@ class _Garbled(Exception):
 
 
 class _Ended(Exception):
-    """The output ended before the final line.
-
-    ``args[0]`` is the part of a line that never finished, empty when the
-    output ended between lines.
-    """
+    """The output ended before the final line."""
 
 
 def _read_line(stream: IO[bytes]) -> bytes:
     """Read one line of a reply, without its newline.
 
     Raises:
-        _Ended: If the output has ended, or ends in the middle of a line;
-            ``args[0]`` holds the bytes of the line that never finished,
-            empty when the output ended between lines.
+        _Ended: If the output has ended, or ends in the middle of a line.
         _Garbled: If the line is longer than any line of a reply.
     """
     raw = stream.readline(_MAX_LINE + 1)
@@ -236,7 +230,7 @@ def _read_line(stream: IO[bytes]) -> bytes:
         return raw[:-1]
     if len(raw) > _MAX_LINE:
         raise _Garbled(raw)
-    raise _Ended(raw)
+    raise _Ended
 
 
 def read_reply(stream: IO[bytes], item: re.Pattern[bytes], max_items: int) -> Reply:
@@ -365,13 +359,13 @@ def call(
         ),
         threading.Thread(target=_keep_tail, args=(proc.stderr, wrote), daemon=True),
     ]
-    came_back = False
+    got_a_line = False
     try:
         for thread in threads:
             thread.start()
         try:
             line = _read_line(proc.stdout)
-            came_back = True
+            got_a_line = True
             first = _FIRST_LINE.fullmatch(line)
             if first is None or int(first.group(1)) != dest_helper.FORMAT:
                 raise _Garbled(line)
@@ -389,8 +383,8 @@ def call(
             return reply
         except _Garbled as garbled:
             raise NotUnderstood(host, f'got "{_shown(garbled.args[0])}"') from None
-        except _Ended as early:
-            came_back = came_back or bool(early.args[0])
+        except _Ended:
+            pass
         # The output ended early. What ssh exits with says why: 255 is its
         # own failure status, which the helper never uses.
         try:
@@ -401,7 +395,7 @@ def call(
         said = _last_line(bytes(wrote))
         if status == 255:
             raise Unreachable(host, said or "exit status 255")
-        if not came_back:
+        if not got_a_line:
             ended = "ssh did not exit" if status is None else f"exit status {status}"
             raise HelperUnavailable(host, said or ended)
         raise NotUnderstood(

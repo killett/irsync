@@ -148,6 +148,20 @@ class TestReadReply:
             read_reply(stream, STEP_ITEM, 5)
         assert stream.tell() == 65
 
+    @pytest.mark.parametrize("text", [b"failed 2147483648\n", b"root 9999999999\n"])
+    def test_a_number_too_large_to_be_an_errno_is_refused(self, text):
+        # Behavior: the number of a final line stays within what a C int
+        # holds, so that no number the grammar accepts can break what is
+        # done with it.
+        # Bug caught: a number of ten digits is accepted, reaches
+        # os.strerror, which raises OverflowError, an exception nothing
+        # above expects: a hostile remote would turn a refusal into a
+        # traceback, after renames were made in the middle of a replay.
+        # Expected values: 2147483648 is one more than the largest C int,
+        # and 9999999999 is ten digits; both are outside the grammar.
+        with pytest.raises(remote._Garbled):
+            read_reply(io.BytesIO(text), STEP_ITEM, 5)
+
     @pytest.mark.parametrize("text", [b"", b"moved\n", b"moved\nmo"])
     def test_output_that_ends_before_the_final_line_is_not_a_reply(self, text):
         # Bug caught: taking a reply cut off by a lost connection for a
@@ -273,29 +287,30 @@ class TestCall:
 
         assert excinfo.value.reason == "the reply ended early: ValueError: boom"
 
-    def test_output_that_ends_inside_its_first_line_is_not_understood(self):
-        # Behavior: output that stops part-way through its first line, with
-        # a status other than 255, is a reply that ended early: something
-        # did come back, so this is not "the helper cannot run".
-        # Bug caught: counting only whole lines as output reports a remote
-        # that printed something and stopped as having no helper, and
-        # offers --no-remote-helper for it.
-        # Expected values: NotUnderstood with "the reply ended early", and
-        # nothing after it, since the remote wrote no error line.
+    def test_bytes_that_never_make_a_line_mean_the_helper_did_not_run(self):
+        # Behavior: output that ends before one whole line, with a status
+        # other than 255, means the helper never answered; the reason is
+        # the remote's own last error line. A key whose forced command is
+        # "rsync --server" does this: rsync writes its 4-byte greeting and
+        # exits with status 2 (probed with rsync 3.4.1 on 2026-11-28).
+        # Bug caught: counting those bytes as a reply that ended early
+        # gives the refusal that blames a login banner, says rsync is
+        # stopped as well, and never names --no-remote-helper, which is
+        # the remedy for such a key.
+        # Expected values: HelperUnavailable with rsync's last error line.
+        said = "rsync error: protocol incompatibility (code 2) at compat.c(622)"
         command = _fake(
             "import sys\n"
-            "sys.stdout.write('irsync-hel')\n"
+            "sys.stdout.buffer.write(b' \\x00\\x00\\x00')\n"
             "sys.stdout.flush()\n"
-            "sys.exit(1)\n"
+            f"sys.stderr.write({said + chr(10)!r})\n"
+            "sys.exit(2)\n"
         )
 
-        with pytest.raises(NotUnderstood) as excinfo:
+        with pytest.raises(HelperUnavailable) as excinfo:
             remote.call(command, _HELLO, host="nas")
 
-        assert (excinfo.value.host, excinfo.value.reason) == (
-            "nas",
-            "the reply ended early",
-        )
+        assert (excinfo.value.host, excinfo.value.reason) == ("nas", said)
 
     def test_another_format_version_is_not_understood(self):
         # Bug caught: reading a reply in a format this irsync does not know.
