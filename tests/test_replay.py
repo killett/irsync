@@ -167,6 +167,31 @@ class TestApplyMoves:
         assert not (tmp_path / "stay-new.txt").exists()
         assert not (tmp_path / "cross-new.txt").exists()
 
+    def test_the_cross_device_refusal_escapes_the_path(self, tmp_path, monkeypatch):
+        # Behavior: the path the cross-device refusal names is escaped, as
+        # a preview escapes it (AD-34).
+        # Bug caught: the name of the entry on another filesystem comes
+        # from the source tree, and an ESC in it reached the terminal raw.
+        # Expected values: "cross" then ESC [ 2 J, shown with \x1b; the
+        # root's own text has nothing to escape.
+        name = "cross\x1b[2J"
+        (tmp_path / name).write_text("b")
+        cross_inode = (tmp_path / name).stat().st_ino
+        real_device = dest_helper._device
+
+        def fake_device(st):
+            return real_device(st) + (1 if st.st_ino == cross_inode else 0)
+
+        monkeypatch.setattr(dest_helper, "_device", fake_device)
+
+        with pytest.raises(CrossDeviceMoveError) as exc_info:
+            apply_moves(dir_moves=[], file_moves=[(name, "new")], dest_root=tmp_path)
+
+        assert exc_info.value.strerror == (
+            f"path {tmp_path}/cross\\x1b[2J is on a different filesystem than "
+            f"dest_root {tmp_path}"
+        )
+
     @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
     def test_a_root_that_cannot_be_opened_is_an_error_naming_it(self, tmp_path):
         # Behavior: a destination root that exists but cannot be reached is
@@ -402,6 +427,35 @@ class TestTally:
             "replay: d2 -> e2 runs through a symlink in the destination /backup, "
             "skipping",
             "replay: destination exists, skipping: g2 in /backup",
+        ]
+
+    def test_the_names_in_its_log_lines_are_escaped(self, caplog):
+        # Behavior: the paths in the replay's warnings, and in its debug
+        # line for a missing source, are escaped as a preview escapes them
+        # (AD-34).
+        # Bug caught: the names come from the source tree (a downloaded
+        # archive, say); a name holding an ESC and a newline went into the
+        # log raw, where it could restyle the terminal or fake a log line.
+        # Expected values: by display_name's rules, ESC is \x1b and a
+        # newline \n; the destination is not a name from the source.
+        plan = ReplayPlan(
+            checks=(),
+            steps=(
+                ("a\x1b[2J\nINFO fake line", "b\x1b[2J"),
+                ("c", "taken\n"),
+                ("gone\x1b", "x"),
+            ),
+            dir_steps=0,
+        )
+
+        with caplog.at_level("DEBUG"):
+            tally(plan, ["symlink", "exists", "missing"], "/backup")
+
+        assert caplog.messages == [
+            "replay: a\\x1b[2J\\nINFO fake line -> b\\x1b[2J runs through a "
+            "symlink in the destination /backup, skipping",
+            "replay: destination exists, skipping: taken\\n in /backup",
+            "replay: source missing, skipping: gone\\x1b in /backup",
         ]
 
     def test_an_outcome_for_every_step_or_none(self):

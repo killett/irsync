@@ -72,13 +72,14 @@ class TestReadReply:
         [
             (b"ok\n", LOOK_ITEM, Reply((), b"ok", 0)),
             (
-                b"f 5 1700000000123456789\n-\nd 4096 -1\nl 3 0\no 0 7\nok\n",
+                b"f 5 1700000000123456789\n-\nd 4096 -9223372036854775808000000000\n"
+                b"l 3 0\no 0 7\nok\n",
                 LOOK_ITEM,
                 Reply(
                     (
                         b"f 5 1700000000123456789",
                         b"-",
-                        b"d 4096 -1",
+                        b"d 4096 -9223372036854775808000000000",
                         b"l 3 0",
                         b"o 0 7",
                     ),
@@ -104,8 +105,11 @@ class TestReadReply:
         # the number, would report a failed replay as done; a number bound
         # tighter than nine digits would refuse a three-digit errno or a
         # large check index as garbage.
+        # A look's mtime may have 28 digits, as lstat can give a local
+        # destination: a 64-bit count of seconds, in nanoseconds.
         # Expected values: 122 is EDQUOT on Linux; 999999999 is the largest
-        # number of nine digits.
+        # number of nine digits; -9223372036854775808000000000 is -2**63
+        # seconds in nanoseconds, 28 digits.
         assert read_reply(io.BytesIO(text), item, 5) == expected
 
     @pytest.mark.parametrize(

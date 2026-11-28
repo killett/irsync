@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Protocol, cast
 
 from irsync import dest_helper, remote
+from irsync.display import display_name
 from irsync.paths import split_remote
 from irsync.replay import (
     CrossDeviceMoveError,
@@ -394,10 +395,10 @@ class RemoteDestination:
             outcomes = [line.decode("ascii") for line in reply.items]
             return tally(plan, outcomes, self._where)
         if reply.final == b"xdev" and not done and reply.number < len(plan.checks):
+            checked = display_name(f"{self._where}/{plan.checks[reply.number]}")
             raise CrossDeviceMoveError(
                 errno.EXDEV,
-                f"path {self._where}/{plan.checks[reply.number]} is on a "
-                f"different filesystem than {self._where}",
+                f"path {checked} is on a different filesystem than {self._where}",
             )
         if reply.final == b"failed" and done < len(plan.steps):
             failed = OSError(reply.number, os.strerror(reply.number))

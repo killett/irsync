@@ -184,8 +184,11 @@ class Reply:
     number: int
 
 
-LOOK_ITEM = re.compile(rb"-|[dflo] \d{1,20} -?\d{1,20}")
-"""A look's item line: nothing there, or type, size and mtime in nanoseconds."""
+LOOK_ITEM = re.compile(rb"-|[dflo] \d{1,20} -?\d{1,28}")
+"""A look's item line: nothing there, or type, size and mtime in nanoseconds.
+
+The size is a 64-bit count, at most 20 digits; the mtime a 64-bit count of
+seconds in nanoseconds, at most 28, as ``lstat`` gives a local destination."""
 
 STEP_ITEM = re.compile(rb"moved|missing|exists|symlink")
 """A replay's item line: how one step ended."""
@@ -197,7 +200,7 @@ _FIRST_LINE = re.compile(rb"irsync-helper (\d{1,3}) (\d{1,3})\.(\d{1,3})")
 _FINAL_LINE = re.compile(rb"(ok|bad-request)|(failed|xdev|root) (\d{1,9})")
 
 _MAX_LINE = 64
-"""No line of a reply is longer; the longest is a look's item, under 50 bytes."""
+"""No line of a reply is longer; the longest is a look's item, 52 bytes."""
 
 _STDERR_KEPT = 4096
 _SHOWN = 200

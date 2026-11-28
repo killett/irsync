@@ -11,6 +11,7 @@ from pathlib import Path
 
 from irsync import dest_helper
 from irsync.diff import make_parent_substituter, plan_directory_moves
+from irsync.display import display_name
 
 
 class CrossDeviceMoveError(OSError):
@@ -113,16 +114,20 @@ def tally(plan: ReplayPlan, outcomes: Sequence[str], where: str) -> ReplayResult
             logging.warning(
                 "replay: %s -> %s runs through a symlink in the destination %s, "
                 "skipping",
-                old,
-                new,
+                display_name(old),
+                display_name(new),
                 where,
             )
         elif outcome == "exists":
             logging.warning(
-                "replay: destination exists, skipping: %s in %s", new, where
+                "replay: destination exists, skipping: %s in %s",
+                display_name(new),
+                where,
             )
         else:
-            logging.debug("replay: source missing, skipping: %s in %s", old, where)
+            logging.debug(
+                "replay: source missing, skipping: %s in %s", display_name(old), where
+            )
     return ReplayResult(dirs_moved=dirs_moved, files_moved=files_moved, skipped=skipped)
 
 
@@ -184,8 +189,8 @@ def apply_moves(
     except dest_helper.CrossDevice as e:
         raise CrossDeviceMoveError(
             errno.EXDEV,
-            f"path {dest_root / plan.checks[e.index]} is on a different "
-            f"filesystem than dest_root {dest_root}",
+            f"path {display_name(str(dest_root / plan.checks[e.index]))} is on a "
+            f"different filesystem than dest_root {dest_root}",
         ) from e
     except dest_helper.Failed as e:
         old, new = plan.steps[e.index]

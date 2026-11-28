@@ -465,6 +465,22 @@ class TestRemoteRepliesMappedToWhatLocalRaises:
 
         assert "path nas:/backup/c is on a different filesystem" in str(excinfo.value)
 
+    def test_the_cross_device_refusal_escapes_the_path(self, monkeypatch):
+        # Behavior: the path an "xdev" refusal names is escaped, as a
+        # preview escapes it (AD-34).
+        # Bug caught: the check path is a name from the source tree, and an
+        # ESC in it reached the terminal raw.
+        # Expected values: the one check path, "a" then ESC [ 2 J, shown
+        # with \x1b, under the destination as typed.
+        far = self._answering(monkeypatch, Reply((), b"xdev", 0))
+
+        with pytest.raises(CrossDeviceMoveError) as excinfo:
+            far.replay(dir_moves=[], file_moves=[("a\x1b[2J", "b")])
+
+        assert excinfo.value.strerror == (
+            "path nas:/backup/a\\x1b[2J is on a different filesystem than nas:/backup"
+        )
+
     def test_failed_is_the_oserror_of_that_number_at_the_step_that_did_not_run(
         self, monkeypatch
     ):
