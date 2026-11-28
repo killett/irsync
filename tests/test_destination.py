@@ -209,18 +209,22 @@ class TestLook:
     def test_paths_are_asked_folder_by_folder(self, tmp_path, monkeypatch):
         # Behavior: the helper gets the paths sorted, so each folder is
         # walked to once even when the caller's rows interleave folders.
-        # Bug caught: passing the rows on in the caller's order costs a walk
-        # from the root every time the folder changes.
-        # Expected values: "d" and "e" opened once each.
-        for rel in ("d/a", "d/b", "e/x"):
+        # Bug caught: passing the rows on in the caller's order, or in a
+        # set's order, costs a walk from the root every time the folder
+        # changes.
+        # Expected values: "d", "e", "f" and "g" opened once each, in that
+        # order. Eight rows that alternate between four folders are almost
+        # never grouped so by a set, whatever the hash seed.
+        rows = ["d/b", "e/a", "f/b", "g/a", "d/a", "e/b", "f/a", "g/b"]
+        for rel in rows:
             _file(tmp_path / rel)
         tried = self._opened_below_the_root(monkeypatch)
 
-        seen = LocalDestination(tmp_path).look(["d/b", "e/x", "d/a"])
+        seen = LocalDestination(tmp_path).look(rows)
 
-        assert sorted(seen) == ["d/a", "d/b", "e/x"]
+        assert sorted(seen) == sorted(rows)
         assert all(there is not None for there in seen.values())
-        assert tried == [b"d", b"e"]
+        assert tried == [b"d", b"e", b"f", b"g"]
 
 
 class TestReplay:

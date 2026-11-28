@@ -1,12 +1,13 @@
 """dest_helper: what irsync does on a backup, on real trees."""
 
 import errno
+import io
 import os
 from pathlib import Path
 
 import pytest
 
-from irsync import dest_helper
+from irsync import dest_helper, remote
 from irsync.dest_helper import BadRequest, CrossDevice, Failed, look, run_steps
 
 _T = 1_700_000_000_123_456_789
@@ -141,7 +142,9 @@ class TestLook:
         # Bug caught: following the link would report a file outside the
         # backup as held there. link/sub catches a check of the immediate
         # parent alone, since "sub" is a real folder behind the link.
-        # Expected values: both victims exist through the link, so only
+        # d/link, a link inside a real folder, catches a walk that refuses
+        # a link only at the first level below the root.
+        # Expected values: every victim exists through its link, so only
         # "not followed" explains None.
         root = tmp_path / "backup"
         root.mkdir()
@@ -149,12 +152,17 @@ class TestLook:
         _file(outside / "victim.txt")
         _file(outside / "sub" / "victim.txt")
         os.symlink(outside, root / "link")
+        (root / "d").mkdir()
+        os.symlink(outside, root / "d" / "link")
         assert (root / "link" / "sub" / "victim.txt").is_file()
+        assert (root / "d" / "link" / "victim.txt").is_file()
 
-        answers = _look(root, "link/victim.txt", "link/sub/victim.txt", "link")
+        answers = _look(
+            root, "link/victim.txt", "link/sub/victim.txt", "d/link/victim.txt", "link"
+        )
 
-        assert answers[:2] == [None, None]
-        assert answers[2] is not None and answers[2][0] == "l"
+        assert answers[:3] == [None, None, None]
+        assert answers[3] is not None and answers[3][0] == "l"
 
     def test_a_symlink_on_the_way_to_the_root_is_followed(self, tmp_path):
         # Behavior: the root may be reached through a symlink (a symlinked
@@ -288,6 +296,24 @@ class TestLook:
 
         assert answers == [None, None, None]
         assert recorder.names == [b"gone"]
+
+    def test_a_folder_found_missing_hides_only_what_lies_below_it(self, tmp_path):
+        # Behavior: a folder remembered as missing makes the paths below it
+        # absent, and no other path: not one in a folder whose name only
+        # begins the same way, nor one beside it in the same parent.
+        # Bug caught: matching a remembered folder as a prefix of the text,
+        # without the "/" boundary, answers gone2/f as absent once "gone"
+        # is known missing; remembering the parent ("d") instead of the
+        # folder that is missing ("d/gone") does the same to d/other/f.
+        # Rsync would then be said to create files the backup holds.
+        # Expected values: d/other/f and gone2/f exist (4 bytes, the mtime
+        # set by hand); d/gone and gone do not.
+        _file(tmp_path / "d" / "other" / "f")
+        _file(tmp_path / "gone2" / "f")
+
+        answers = _look(tmp_path, "d/gone/a", "d/other/f", "gone/f", "gone2/f")
+
+        assert answers == [None, ("f", 4, _T), None, ("f", 4, _T)]
 
     def test_paths_in_one_folder_walk_to_it_once(self, tmp_path, monkeypatch):
         # Behavior: consecutive paths in the same folder share one walk.
@@ -477,6 +503,43 @@ class TestSteps:
         assert _steps(tmp_path, ("src.txt", "dst.txt")) == ["exists"]
         assert (tmp_path / "dst.txt").read_bytes() == b"late"
         assert (tmp_path / "src.txt").read_bytes() == b"src"
+
+    @pytest.mark.parametrize(
+        "refusal", [errno.EINVAL, errno.ENOSYS], ids=errno.errorcode.get
+    )
+    def test_a_kernel_that_refuses_the_flag_falls_back_to_looking_first(
+        self, tmp_path, monkeypatch, refusal
+    ):
+        # Behavior: when renameat2 is there but answers EINVAL (a
+        # filesystem without RENAME_NOREPLACE) or ENOSYS (a kernel without
+        # the call), the step looks first and then renames: a free name is
+        # renamed to, a taken one is left alone.
+        # Bug caught: raising that errno as a failure would stop every
+        # replay on such a backup at its first step (the fixture
+        # "no_overwrite" reaches the fallback only with no renameat2 at
+        # all, so it cannot see this).
+        # Expected values: the stand-in answers as such a kernel does, -1
+        # with the errno set, and both steps reach it.
+        ctypes = pytest.importorskip("ctypes")
+        asked = []
+
+        def refusing(old_fd, old_name, new_fd, new_name, flags):
+            asked.append(new_name)
+            ctypes.set_errno(refusal)
+            return -1
+
+        monkeypatch.setattr(dest_helper, "_noreplace_rename", lambda: refusing)
+        _file(tmp_path / "a", b"a")
+        _file(tmp_path / "c", b"c")
+        _file(tmp_path / "taken", b"kept")
+
+        assert _steps(tmp_path, ("a", "b"), ("c", "taken")) == ["moved", "exists"]
+
+        assert asked == [b"b", b"taken"]
+        assert (tmp_path / "b").read_bytes() == b"a"
+        assert not (tmp_path / "a").exists()
+        assert (tmp_path / "taken").read_bytes() == b"kept"
+        assert (tmp_path / "c").read_bytes() == b"c"
 
     def test_a_source_that_vanishes_at_the_last_moment_is_missing(
         self, tmp_path, monkeypatch, no_overwrite
@@ -747,14 +810,17 @@ class TestSteps:
             [("a", "link/a")],
             [("link/a", "x")],
             [("a", "blocker/a")],
+            [("d/f", "d/g")],
         ],
         ids=str,
     )
     def test_every_descriptor_is_closed_again(self, tmp_path, monkeypatch, steps):
         # Bug caught: a step that ends early, at any of its outcomes,
-        # returned without closing the two directories it had opened.
+        # returned without closing the two directories it had opened; the
+        # check before the first rename, entering "d" for d/f, left the
+        # directory it came from open.
         root, _outside = _backup_with_a_link_out(tmp_path)
-        for name in ("a", "taken", "blocker"):
+        for name in ("a", "taken", "blocker", "d/f"):
             _file(root / name)
         descriptors = _Descriptors(monkeypatch)
 
@@ -840,3 +906,30 @@ class TestCrossFilesystemCheck:
 
         assert outcomes == ["symlink"]
         assert (root / "a").read_bytes() == b"a"
+
+    def test_serve_answers_a_path_on_another_filesystem_with_its_index(
+        self, tmp_path, monkeypatch
+    ):
+        # Behavior: the reply to a replay whose third check path is on
+        # another filesystem is "xdev 2", with no outcome before it: no
+        # step was carried out.
+        # Bug caught: answering "failed 2", the final line of a step that
+        # failed, reads on the client as ENOENT at the first step instead
+        # of the cross-device refusal; no other test makes serve write
+        # "xdev", since none can mount a second filesystem.
+        # Expected values: the checks are a, a2, cross; cross is index 2.
+        _file(tmp_path / "a")
+        _file(tmp_path / "cross")
+        self._elsewhere(monkeypatch, tmp_path / "cross")
+        request = remote.encode_request(
+            "replay",
+            os.fsencode(tmp_path),
+            [b"a", b"a2", b"cross", b"a", b"a2", b"cross", b"cross2"],
+            [3, 2],
+        )
+        reply = io.BytesIO()
+
+        dest_helper.serve(io.BytesIO(request), reply)
+
+        assert reply.getvalue() == b"xdev 2\n"
+        assert (tmp_path / "a").exists() and not (tmp_path / "a2").exists()

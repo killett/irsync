@@ -606,16 +606,39 @@ class TestARemoteThatIsNotReady:
         ]
         assert _user_files(dest) == before
 
+    @pytest.mark.parametrize(
+        ("then", "why"),
+        [
+            (
+                'echo "python3: gone" >&2; exit 127',
+                "irsync's helper could not run there: python3: gone",
+            ),
+            (
+                'echo "Connection to nas closed by remote host." >&2; exit 255',
+                "ssh could not reach it or lost the connection: Connection to "
+                "nas closed by remote host.",
+            ),
+            (
+                "echo garbage; exit 0",
+                'it did not answer as irsync\'s helper does: got "garbage"',
+            ),
+        ],
+        ids=["the helper is gone", "the connection is lost", "not the helper's reply"],
+    )
     def test_a_replay_that_does_not_finish_stops_before_rsync(
-        self, tmp_path, basic_options, caplog, remote_host, ssh_calls
+        self, tmp_path, basic_options, caplog, remote_host, ssh_calls, then, why
     ):
-        # Behavior: if the remote stops answering between the readiness
-        # check and the replay, the run stops before rsync and keeps the
-        # snapshot, so the next run plans the same moves.
+        # Behavior: if the remote stops answering as the helper does
+        # between the readiness check and the replay, the run stops before
+        # rsync and keeps the snapshot, so the next run plans the same
+        # moves; the refusal says which of the three things happened.
         # Bug caught: going on to rsync would delete the moved file on the
-        # backup and send it again; saving the snapshot would lose the move.
+        # backup and send it again; saving the snapshot would lose the move;
+        # wording a lost connection as a helper that cannot run sends the
+        # user to the wrong remedy.
         # Expected values: the stand-in python3 works once (the check),
-        # then is gone (the replay).
+        # then (the replay) is gone, plays ssh losing the connection (exit
+        # 255), or prints a line that is no reply.
         src, dest, before, snapshot = self._renamed(
             tmp_path, remote_host, basic_options, caplog
         )
@@ -623,18 +646,16 @@ class TestARemoteThatIsNotReady:
         used = tmp_path / "python3-was-used-once"
         remote_python(
             tmp_path,
-            f'if [ -e "{used}" ]; then echo "python3: gone" >&2; exit 127; fi\n'
-            f': > "{used}"\n{real}',
+            f'if [ -e "{used}" ]; then {then}; fi\n: > "{used}"\n{real}',
         )
 
         rc, _diffs = _backup(src, dest, remote_host, basic_options, caplog)
 
         assert rc == EXIT_REFUSED
         assert _refusals(caplog) == [
-            "Refusing to continue: the replay on standin did not finish (irsync's "
-            "helper could not run there: python3: gone). Renames already made "
-            "stay, and the next run skips them; rsync has not run and the "
-            "snapshot is unchanged."
+            f"Refusing to continue: the replay on standin did not finish ({why}). "
+            "Renames already made stay, and the next run skips them; rsync has "
+            "not run and the snapshot is unchanged."
         ]
         assert _user_files(dest) == before
         assert (src / SNAPSHOT_FILENAME).read_bytes() == snapshot

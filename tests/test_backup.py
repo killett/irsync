@@ -423,6 +423,49 @@ class TestRenameOptimization:
         # Old path is gone on dest too
         assert not dest_file_old.exists()
 
+    def test_no_remote_helper_changes_nothing_for_a_local_destination(
+        self, tmp_path, basic_options, caplog
+    ):
+        # Behavior: --no-remote-helper concerns a remote destination only;
+        # a rename to a local backup is still listed as a move and replayed
+        # (design section 5).
+        # Bug caught: reading the flag before asking whether the
+        # destination is local would leave a local backup without its
+        # replay: the move listed as a deletion and a creation, and rsync
+        # deleting the renamed file there and copying it again.
+        # Expected values: one file move, by hand; the log lines are what a
+        # replayed rename gives. The inode alone cannot tell, since the
+        # kernel may hand the freed inode to the copy rsync sends. Three
+        # more files keep the bug's one deletion under the >50% guard.
+        src, dest = tmp_path / "src", tmp_path / "dest"
+        src.mkdir()
+        for name in ("a.txt", "k1", "k2", "k3"):
+            (src / name).write_text(name)
+        flag = _args(no_remote_helper=True)
+
+        def backup() -> int:
+            caplog.clear()
+            with caplog.at_level(logging.INFO):
+                return run_backup(
+                    source_arg=str(src),
+                    destination_arg=str(dest),
+                    options=basic_options,
+                    args=flag,
+                )
+
+        assert backup() == 0
+        inode = inode_for(dest / "a.txt")
+        (src / "a.txt").rename(src / "b.txt")
+
+        assert backup() == 0
+
+        assert [m for m in caplog.messages if m.startswith(("Diff:", "Replay:"))] == [
+            "Diff: 0 dir moves, 1 file moves, 0 modified, 0 created, 0 deleted.",
+            "Replay: 0 dir moves applied, 1 file moves applied, 0 skipped.",
+        ]
+        assert inode_for(dest / "b.txt") == inode
+        assert not (dest / "a.txt").exists()
+
 
 class TestForceFlag:
     def test_force_runs_rsync_even_with_no_changes(

@@ -227,7 +227,7 @@ class TestARequestThatIsNotWhole:
             (b"irsync-request 1 replay 4 2\n", b"irsync-request 1 replay 4 1\n"),
             (b"irsync-request 1 replay 4 2\n", b"irsync-request 1 replay 2 4\n"),
             (b"irsync-request 1 replay 4 2\n", b"irsync-request 1 replay 4\n"),
-            (b"irsync-request 1 replay 4 2\n", b"irsync-request 1 replay 4 -2\n"),
+            (b"irsync-request 1 replay 4 2\n", b"irsync-request 1 replay -4 6\n"),
             (b"irsync-request 1 replay 4 2\n", b"irsync-request 1 replay 4 x\n"),
             (b"irsync-request 1 replay 4 2\n", b"irsync-request 2 replay 4 2\n"),
             (b"irsync-request 1 replay 4 2\n", b"irsync-request 1 remove 4 2\n"),
@@ -252,6 +252,8 @@ class TestARequestThatIsNotWhole:
         # all refused whole.
         # Bug caught: trusting the header's counts over what arrived, or
         # the reverse, lets a damaged request rename the wrong pairs.
+        # Expected values: "replay -4 6" adds up to the eight strings
+        # (-4 + 2 * 6), so only the check that a count is digits refuses it.
         request = _two_renames(tmp_path)
         assert request.count(old) == 1
 
@@ -454,14 +456,18 @@ class TestTheHelperStandsAlone:
         # these. It has no call that deletes, opens a file, or writes one.
         # Bug caught: a later edit that adds os.unlink, os.replace or
         # open() widens what a tampered request or a bug can do on a
-        # backup; this list has to be changed on purpose.
-        os_names, builtins_called = set(), set()
+        # backup; this list has to be changed on purpose. "from os import
+        # unlink" would hide such a call from the attribute check, so no
+        # name may be imported from os.
+        os_names, builtins_called, from_os = set(), set(), []
         for node in ast.walk(_helper_tree()):
             if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
                 if node.value.id == "os":
                     os_names.add(node.attr)
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
                 builtins_called.add(node.func.id)
+            if isinstance(node, ast.ImportFrom) and node.module == "os":
+                from_os.extend(alias.name for alias in node.names)
 
         assert {name for name in os_names if not name.startswith("O_")} == {
             "close",
@@ -482,3 +488,4 @@ class TestTheHelperStandsAlone:
             "O_RDONLY",
         }
         assert not {"open", "exec", "eval", "compile", "__import__"} & builtins_called
+        assert from_os == []

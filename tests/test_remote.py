@@ -92,8 +92,8 @@ class TestReadReply:
                 Reply((b"moved", b"missing", b"exists", b"symlink"), b"ok", 0),
             ),
             (b"moved\nfailed 13\n", STEP_ITEM, Reply((b"moved",), b"failed", 13)),
-            (b"xdev 2\n", STEP_ITEM, Reply((), b"xdev", 2)),
-            (b"root 13\n", LOOK_ITEM, Reply((), b"root", 13)),
+            (b"xdev 999999999\n", STEP_ITEM, Reply((), b"xdev", 999999999)),
+            (b"root 122\n", LOOK_ITEM, Reply((), b"root", 122)),
             (b"bad-request\n", LOOK_ITEM, Reply((), b"bad-request", 0)),
         ],
     )
@@ -101,7 +101,11 @@ class TestReadReply:
         # Behavior: item lines up to a final line; the final line's word
         # and number.
         # Bug caught: a parser that took "failed 13" for an item, or lost
-        # the number, would report a failed replay as done.
+        # the number, would report a failed replay as done; a number bound
+        # tighter than nine digits would refuse a three-digit errno or a
+        # large check index as garbage.
+        # Expected values: 122 is EDQUOT on Linux; 999999999 is the largest
+        # number of nine digits.
         assert read_reply(io.BytesIO(text), item, 5) == expected
 
     @pytest.mark.parametrize(
@@ -226,6 +230,38 @@ class TestCall:
             remote.call(_says(status=1), _HELLO, host="nas")
 
         assert excinfo.value.reason == "exit status 1"
+
+    def test_the_remotes_last_error_line_is_cut_short_and_escaped(self):
+        # Behavior: of what the remote wrote to standard error, the last
+        # line is shown, cut to 200 bytes, with its control characters
+        # escaped (design section 4).
+        # Bug caught: standard error is the one place a remote can put free
+        # text; shown raw it could clear or restyle the terminal, and shown
+        # whole a line could be as long as the remote likes.
+        # Expected values: a 300-byte line that opens with the 4-byte
+        # sequence ESC [ 2 J; its first 200 bytes are that sequence and 196
+        # "x", with the ESC shown as \x1b.
+        line = "\x1b[2J" + "x" * 296
+        command = _says(status=127, stderr=f"motd\n{line}\n")
+
+        with pytest.raises(HelperUnavailable) as excinfo:
+            remote.call(command, _HELLO, host="nas")
+
+        assert excinfo.value.reason == "\\x1b[2J" + "x" * 196
+
+    def test_only_the_tail_of_the_remotes_error_output_is_kept(self):
+        # Behavior: of the remote's standard error only the last 4096 bytes
+        # are kept, so a line written before them is never shown.
+        # Bug caught: keeping all of it lets a remote make irsync hold as
+        # much as it cares to write.
+        # Expected values: a marker line, then 5000 newlines; the kept tail
+        # is newlines only, so the reason falls back to the exit status.
+        command = _says(status=127, stderr="marker\n" + "\n" * 5000)
+
+        with pytest.raises(HelperUnavailable) as excinfo:
+            remote.call(command, _HELLO, host="nas")
+
+        assert excinfo.value.reason == "exit status 127"
 
     def test_a_python_too_old(self):
         # Behavior: the first line names a Python older than 3.9.
