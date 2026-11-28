@@ -1,8 +1,10 @@
 # Design: replay moves on a remote backup over ssh
 
 Date: 2026-11-28
-Status: approved section by section in conversation on 2026-11-28; this file
-awaits the owner's review. No plan yet.
+Status: approved by the owner on 2026-11-28 ("approved"). Plan:
+`docs/superpowers/plans/2026-11-28-replay-over-ssh.md`. Amended the same day
+with what writing the plan turned up; each change is listed under "Amended
+while planning" at the end.
 
 ## Problem
 
@@ -22,9 +24,11 @@ has. This design fixes them, because it replaces the code they are in.
 
 3. The local replay checks that no folder on a path is a symlink and then
    renames by path (`_move_no_clobber`). A symlink put in place between the
-   check and the rename is followed, out of the backup. Read in the code, not
-   reproduced as an attack. It matters when another account can write inside
-   the backup tree, most of all when the replay runs as root.
+   check and the rename is followed, out of the backup. Reproduced on
+   2026-11-28: with a second thread swapping a folder of the backup for a
+   symlink, a replayed file landed outside the backup, usually on the first
+   move (5 runs of 5). It matters when another account can write inside the
+   backup tree, most of all when the replay runs as root.
 4. A file replaced by a folder of the same name, with another file moved into
    that folder, refuses every run. Reproduced end to end on scratch trees on
    2026-11-28 (`main` at 0.2.0): runs 2 and 3 both exit 2 with
@@ -101,10 +105,11 @@ Considered and set aside:
 
 ### 2. What the helper may do, and how it stays inside the root
 
-**Operations.** Inside the backup root the helper opens directories for
-reading, examines an entry (`lstat`), creates a missing directory, and
-renames. It has no code that deletes, that opens a file, or that writes
-one. rsync stays the only thing that deletes or changes a file on a backup.
+**Operations.** Inside the backup root the helper opens directories as
+handles to walk through, examines an entry (`lstat`), creates a missing
+directory, and renames. It has no code that deletes, that opens a file, or
+that writes one. rsync stays the only thing that deletes or changes a file
+on a backup.
 
 **Paths.** A path in a request is relative to the root. It must be non-empty
 and have no empty, `.` or `..` component. One path that breaks this rejects
@@ -131,7 +136,10 @@ holds nothing: every look answers "absent" and every step "missing".
 **Walking.** The helper never hands the kernel a path of several components
 below the root. It opens each directory in turn, relative to the one before,
 with `O_DIRECTORY | O_NOFOLLOW`, and holds only a handful open at a time
-however deep the tree. The kernel refuses a symlink at each step, so a link
+however deep the tree. On Linux the handle is an `O_PATH` one, which needs
+no read permission on the directory, as looking a path up needs none; a
+plain read-only open would refuse a folder that can be searched but not
+listed (probed). The kernel refuses a symlink at each step, so a link
 swapped in a moment after an earlier look cannot redirect anything. This
 replaces the check-then-use of fault 3.
 
@@ -170,7 +178,8 @@ symlink counts as where it lies, fault 5) and the deepest real directory on
 the way must be on the root's filesystem. If one is not, nothing is renamed
 and the run is refused as now (AD-14). A path behind a symlinked directory
 is left out of the check, since its step ends as `symlink` anyway
-(fault 6).
+(fault 6). An entry that cannot be examined at all (permission denied) is
+left to its step, which then fails with the precise error.
 
 **All or nothing to start.** The helper reads its whole request, checks the
 counts and the closing marker, validates every path, and only then acts. A
@@ -270,8 +279,8 @@ position, which irsync maps back to the path it sent, and an error by its
 number, which irsync words itself. irsync checks every line against this
 grammar, accepts no line longer than 64 bytes and no more item lines than
 it asked for, and reads no further once a line fails. What the remote wrote
-to standard error is thrown away on success; on failure its last 200 bytes
-are shown, passed through `display_name` (AD-34).
+to standard error is thrown away on success; on failure its last line is
+shown, cut to 200 bytes and passed through `display_name` (AD-34).
 
 So a broken or hostile remote can do two things: make a run refuse, and
 give wrong answers to a look, which makes the lists wrong about a backup it
@@ -327,9 +336,12 @@ preview, exits 2, and has written nothing:
 
 | What happened | How irsync knows | Message |
 |---|---|---|
-| ssh could not connect, or lost the connection | ssh's exit status is 255, which the helper itself never uses | (b) |
-| The helper cannot run | no first line, and an exit status other than 255; a first line with a Python older than 3.9; a `~name` path or daemon syntax | (a) |
-| The reply is not the helper's | anything else that breaks the grammar | (c) |
+| ssh could not connect, or lost the connection | the output ends before a whole reply and ssh's exit status is 255, which the helper itself never uses | (b) |
+| The helper cannot run | nothing at all on standard output, and an exit status other than 255; a first line with a Python older than 3.9; a `~name` path or daemon syntax | (a) |
+| The reply is not the helper's | a line that breaks the grammar, the first included (text a remote shell prints at login); or output that ends early with another exit status | (c) |
+
+A whole reply that matched the grammar counts, whatever ssh exits with
+afterwards.
 
 (a) `Refusing: irsync's helper cannot run on HOST (REASON). This run needs
 it to WHAT; nothing has been written. Pass --no-remote-helper to run
@@ -349,7 +361,10 @@ well; nothing has been written.`
 needed", "its path begins with ~name", "an rsync daemon destination has no
 shell") or is the escaped tail of the remote's error output
 ("sh: 1: python3: not found"), or "exit status N" when there is none.
-`START` is the first 40 bytes received, escaped.
+`START` is the offending line, at most 65 bytes of it, escaped and in
+double quotes; when the output simply ended early, the text reads "the
+reply ended early", followed by the last line of the remote's error output
+if there is one.
 
 **When the replay does not finish** (the connection drops, or the reply
 breaks the grammar, after the confirmation): `Refusing to continue: the
@@ -474,6 +489,16 @@ OpenSSH 9.2:
 
 - The loader runs through the repo's stand-in ssh and receives the helper
   and then bytes including NUL and newline, intact (Python 3.13 and 3.9.23).
+- The fixed remote command runs unchanged as `<shell> -c <command>`, the way
+  sshd starts it, under sh, bash, dash, zsh, fish and tcsh.
+- Real Python 3.8, 3.7 and 3.6 answer the preamble with their version and
+  exit with status 3, without running the helper.
+- A directory opened with `O_PATH | O_DIRECTORY | O_NOFOLLOW` refuses a
+  symlink, serves `lstat`, `mkdir`, `rename` and `renameat2` relative to it,
+  and needs no read permission on the directory.
+- The whole implementation was built once in a scratch clone while the plan
+  was written: 757 tests passed and 4 skipped, with Python 3.13 and with
+  3.9.23 playing the remote's `python3`.
 - A planted `json.py` runs without `-I` and does not with it; `PYTHONPATH`
   and `PYTHONSTARTUP` are ignored with it.
 - Opening a symlinked directory with `O_DIRECTORY | O_NOFOLLOW` fails; a
@@ -488,15 +513,14 @@ OpenSSH 9.2:
   starts in and `host:~/x/` under the home directory.
 - A child started in its own session cannot open `/dev/tty`.
 - `pixi exec` supplies a Python 3.9.23.
-- Faults 4 and 5, as described under Problem.
+- Faults 3, 4 and 5, as described under Problem.
 
 Not verified, because nothing here can run it:
 
 - A real ssh server, a real network, and how ssh reports a connection lost
   mid-request.
-- Remote login shells other than `sh` and `bash`. The remote command uses
-  only single quotes, which `zsh`, `fish` and `csh` read alike; that is
-  reasoning, not a run.
+- A remote login shell that prints text or changes directory at start-up,
+  beyond what the stand-in plays.
 - macOS, where the directory-relative calls and the fallback for no
   overwrite will first run in CI.
 - A filesystem that lacks `RENAME_NOREPLACE` on Linux.
@@ -518,3 +542,23 @@ Recorded in `PROGRESS.md` under Open questions:
 - The two lines said to a remote destination under `--no-exclude`: with
   the helper such a run is checked like a local one, so they remain only
   under `--no-remote-helper`.
+
+## Amended while planning (2026-11-28)
+
+Writing the plan meant building the whole change once in a scratch clone.
+It changed nothing the owner decided. It did sharpen this file:
+
+- Fault 3 is reproduced, not only read in the code (Problem).
+- Directories are opened as `O_PATH` handles on Linux, so a folder that can
+  be searched but not listed keeps working (section 2, Walking).
+- The cross-filesystem check leaves an entry it cannot examine to its step
+  (section 2).
+- Which failure gets which message is stated exactly: nothing at all on
+  standard output is "the helper cannot run"; a line that breaks the
+  grammar, text before the first line included, is "did not answer as the
+  helper does"; a whole reply counts whatever ssh exits with afterwards
+  (section 5).
+- Of what a remote wrote to standard error, the last line is shown, not the
+  last 200 bytes of all of it (section 4).
+- zsh, fish and tcsh were run, and real Python 3.6 to 3.8 against the
+  preamble (Verified while designing).
