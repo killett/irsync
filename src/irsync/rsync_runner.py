@@ -8,7 +8,6 @@ import fnmatch
 import logging
 import os
 import re
-import shlex
 import signal
 import subprocess  # noqa: S404 — invoking rsync is the whole point of this module
 import sys
@@ -21,6 +20,7 @@ from irsync.snapshot import (
     SNAPSHOT_FILENAME,
     SNAPSHOT_TEMPFILE_PREFIX,
 )
+from irsync.ssh import rsync_rsh
 
 
 def build_rsync_command(
@@ -72,12 +72,7 @@ def build_rsync_command(
     is_remote_source = ":" in source and not source.startswith("/")
     is_remote_dest = ":" in dest and not dest.startswith("/")
     if is_remote_source or is_remote_dest:
-        ssh_cmd = "ssh"
-        if ssh_port is not None:
-            ssh_cmd += f" -p {ssh_port}"
-        if ssh_key is not None:
-            ssh_cmd += f" -i {shlex.quote(os.fspath(ssh_key))}"
-        cmd.extend(["-e", ssh_cmd])
+        cmd.extend(["-e", rsync_rsh(ssh_port, ssh_key)])
 
     # Anchor each pattern with a leading "/" so only the file at the source
     # root is excluded; without the anchor, rsync's pattern matches the

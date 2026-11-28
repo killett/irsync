@@ -21,6 +21,42 @@ def is_rsync_remote(spec: str | Path) -> bool:
     return bool(REMOTE_RSYNC_RE.match(os.fspath(spec)))
 
 
+def split_remote(spec: str | Path) -> tuple[str, str]:
+    """Split an rsync remote endpoint at its first colon.
+
+    Args:
+        spec: A remote endpoint, ``[user@]host:path``.
+
+    Returns:
+        ``(userhost, path)``: what names the machine, and the path on it as
+        typed.
+    """
+    userhost, _, path = os.fspath(spec).partition(":")
+    return userhost, path
+
+
+def check_remote(spec: str | Path) -> None:
+    """Refuse a remote endpoint whose user or host ssh would read as an option.
+
+    ssh takes an argument that begins with ``-`` as an option wherever it
+    stands, and rsync hands the host to ssh as it is. A host such as
+    ``-oProxyCommand=...`` would run a command on this machine.
+
+    Args:
+        spec: A remote endpoint, ``[user@]host:path``.
+
+    Raises:
+        ValueError: If the user or the host begins with ``-``.
+    """
+    userhost, _path = split_remote(spec)
+    host = userhost.rpartition("@")[2]
+    if userhost.startswith("-") or host.startswith("-"):
+        raise ValueError(
+            f"Refusing the remote endpoint {os.fspath(spec)!r}: a user or host "
+            "name must not begin with '-', which ssh would read as an option."
+        )
+
+
 def ensure_local_dir(pathlike: str | Path) -> Path:
     """Validate that a local path exists and is a directory; return its resolved form.
 
@@ -54,7 +90,7 @@ def with_trailing_slash(spec: str | Path, *, remote: bool) -> str:
     """
     s = os.fspath(spec)
     if remote:
-        userhost, path = s.split(":", 1)
+        userhost, path = split_remote(s)
         if not path.endswith("/"):
             path += "/"
         return f"{userhost}:{path}"

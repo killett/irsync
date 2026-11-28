@@ -9,6 +9,8 @@ sees a remote destination, which is the code path under test.
 import logging
 from pathlib import Path
 
+import pytest
+
 from irsync.backup import EXIT_REFUSED, run_backup
 from irsync.snapshot import LOCKFILE_NAME, SNAPSHOT_FILENAME
 
@@ -203,3 +205,28 @@ class TestRemoteDestinationClaimsNoMoves:
         listed = [ln for ln in lines if ln[:4] in ("  ~ ", "  + ", "  - ")]
         assert listed == ["  + docs/new.txt"]
         assert (dest / "unfinished_downloads" / "part").read_text() == "grown since"
+
+
+class TestAHostThatLooksLikeAnOption:
+    def test_it_is_refused_before_any_process_starts(
+        self, tmp_path, basic_options, monkeypatch
+    ):
+        # Behavior: a destination whose host begins with "-" is refused
+        # while the endpoints are resolved; neither rsync nor ssh is started.
+        # Bug caught: rsync hands such a host to ssh as an option
+        # (-oProxyCommand runs a command on this machine).
+        import subprocess
+
+        def no_process(*_args, **_kwargs):
+            raise AssertionError("a process was started")
+
+        monkeypatch.setattr(subprocess, "Popen", no_process)
+        src, _dest = _tree(tmp_path, "a")
+
+        with pytest.raises(ValueError, match="must not begin with '-'"):
+            run_backup(
+                source_arg=str(src),
+                destination_arg="-oProxyCommand=reboot:/tmp/x",
+                options=basic_options,
+                args=_args(),
+            )

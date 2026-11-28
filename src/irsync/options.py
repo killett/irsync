@@ -7,7 +7,7 @@ from pathlib import Path
 
 from drivecfg import Drive, DriveConfig, UnknownDriveError
 
-from irsync.paths import ensure_local_dir, is_rsync_remote
+from irsync.paths import check_remote, ensure_local_dir, is_rsync_remote
 
 ALL_ARG = "ALL"
 """Source argument meaning "every entry in the configured backup order"."""
@@ -327,8 +327,9 @@ def resolve_endpoints(
 
     Raises:
         ValueError: If the args are invalid (missing dest, unconfigured
-            drive or endpoint, no config loaded, remote-to-remote, recursive
-            paths, identical paths).
+            drive or endpoint, no config loaded, remote-to-remote, a remote
+            user or host that begins with ``-``, recursive paths, identical
+            paths).
         FileNotFoundError: If a local source/dest path does not exist.
         NotADirectoryError: If a local source/dest is not a directory.
     """
@@ -365,6 +366,9 @@ def resolve_endpoints(
             "Remote-to-remote rsync is not supported by this wrapper "
             "(exactly one side must be local)."
         )
+    for endpoint, is_remote in ((source, source_is_remote), (dest, dest_is_remote)):
+        if is_remote:
+            check_remote(endpoint)
 
     if not source_is_remote:
         source = ensure_local_dir(source)

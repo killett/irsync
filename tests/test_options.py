@@ -169,6 +169,23 @@ class TestResolveEndpoints:
         with pytest.raises(ValueError, match="emote-to-remote"):
             resolve_endpoints("u@h:/a", "u@h:/b", basic_options)
 
+    @pytest.mark.parametrize("side", ["source", "destination"])
+    def test_a_remote_whose_host_begins_with_a_dash_is_rejected(
+        self, basic_options, tmp_path, side
+    ):
+        # Behavior: a remote endpoint that ssh would read as an option is
+        # refused when the endpoints are resolved, on either side, before
+        # anything is started.
+        # Bug caught: checking only the destination would let a remote
+        # source through to rsync, which hands the host to ssh.
+        hostile = "-oProxyCommand=reboot:/x"
+        args = (
+            (hostile, str(tmp_path)) if side == "source" else (str(tmp_path), hostile)
+        )
+
+        with pytest.raises(ValueError, match="must not begin with '-'"):
+            resolve_endpoints(*args, basic_options)
+
     def test_source_inside_dest_rejected(self, basic_options, tmp_path):
         outer = tmp_path / "outer"
         outer.mkdir()
