@@ -64,7 +64,7 @@
     {
       "id": 8,
       "subject": "Task 8: CI proves the helper on Python 3.9",
-      "status": "pending",
+      "status": "completed",
       "description": "**Goal:** Add a CI job that runs the suite with a real Python 3.9 as the interpreter wherever a test runs the helper as a remote would, and fails if that interpreter is not a 3.9.\n\n**Files:**\n- Modify: `.github/workflows/test.yml`\n\n**Acceptance Criteria:**\n- [ ] `.github/workflows/test.yml` has a job `helper-floor` that installs Python 3.9 and 3.14, checks that `IRSYNC_TEST_HELPER_PYTHON` is a 3.9, and runs `pytest` with it set\n- [ ] the `check yaml` hook passes\n- [ ] locally, `IRSYNC_TEST_HELPER_PYTHON=<a 3.9> pixi run test -q` ends with `757 passed, 4 skipped`\n\n**Verify:** `pixi run pre-commit run --all-files` \u2192 `check yaml ... Passed`; `IRSYNC_TEST_HELPER_PYTHON=<a 3.9> pixi run test -q` \u2192 `757 passed, 4 skipped`\n\nThe steps, with every code block and diff, are in `docs/superpowers/plans/2026-11-28-replay-over-ssh.md` under \"Task 8: CI proves the helper on Python 3.9\". Read the plan's Global Constraints first.\n\n```json:metadata\n{\"files\": [\".github/workflows/test.yml\"], \"verifyCommand\": \"`pixi run pre-commit run --all-files` \\u2192 `check yaml ... Passed`; `IRSYNC_TEST_HELPER_PYTHON=<a 3.9> pixi run test -q` \\u2192 `757 passed, 4 skipped`\", \"acceptanceCriteria\": [\"`.github/workflows/test.yml` has a job `helper-floor` that installs Python 3.9 and 3.14, checks that `IRSYNC_TEST_HELPER_PYTHON` is a 3.9, and runs `pytest` with it set\", \"the `check yaml` hook passes\", \"locally, `IRSYNC_TEST_HELPER_PYTHON=<a 3.9> pixi run test -q` ends with `757 passed, 4 skipped`\"], \"modelTier\": \"mechanical\"}\n```",
       "blockedBy": [
         7
@@ -89,5 +89,5 @@
       ]
     }
   ],
-  "lastUpdated": "2026-11-28T21:31:29Z"
+  "lastUpdated": "2026-11-28T21:44:32Z"
 }
