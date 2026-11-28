@@ -73,7 +73,7 @@
     {
       "id": 9,
       "subject": "Task 9: Record the decisions in the docs",
-      "status": "pending",
+      "status": "completed",
       "description": "**Goal:** Record AD-39, AD-40 and AD-41 and what they amend in the architecture document, describe remote destinations in the README, and bring `PROGRESS.md` and the design's status line up to date.\n\n**Files:**\n- Modify: `docs/design/irsync-architecture.md`\n- Modify: `README.md`\n- Modify: `PROGRESS.md`\n- Modify: `docs/superpowers/specs/2026-11-28-replay-over-ssh-design.md`\n\n**Acceptance Criteria:**\n- [ ] the architecture document has sections 39, 40 and 41, dated amendments under 9, 14, 16, 37 and 38, rows for `ssh.py`, `dest_helper.py`, `remote.py` and the four new test files, and the total of 761 tests\n- [ ] `README.md` has a Remote destinations section, the rewritten Safety bullet, the three new files in the structure, and the note on running the helper's tests under Python 3.9\n- [ ] `PROGRESS.md` says the work is implemented on the branch and not merged, lists AD-39 to AD-41, has the three new gotchas and the open question about a real ssh server, and counts 41 decisions\n- [ ] the design's Status line says implemented on the branch\n- [ ] `pixi run pre-commit run --all-files` passes and `pixi run test -q` still ends with `757 passed, 4 skipped`\n\n**Verify:** `pixi run pre-commit run --all-files` \u2192 every hook `Passed`; `rg -c '^### (39|40|41)\\.' docs/design/irsync-architecture.md` \u2192 `3`\n\nThe steps, with every code block and diff, are in `docs/superpowers/plans/2026-11-28-replay-over-ssh.md` under \"Task 9: Record the decisions in the docs\". Read the plan's Global Constraints first.\n\n```json:metadata\n{\"files\": [\"docs/design/irsync-architecture.md\", \"README.md\", \"PROGRESS.md\", \"docs/superpowers/specs/2026-11-28-replay-over-ssh-design.md\"], \"verifyCommand\": \"`pixi run pre-commit run --all-files` \\u2192 every hook `Passed`; `rg -c '^### (39|40|41)\\\\.' docs/design/irsync-architecture.md` \\u2192 `3`\", \"acceptanceCriteria\": [\"the architecture document has sections 39, 40 and 41, dated amendments under 9, 14, 16, 37 and 38, rows for `ssh.py`, `dest_helper.py`, `remote.py` and the four new test files, and the total of 761 tests\", \"`README.md` has a Remote destinations section, the rewritten Safety bullet, the three new files in the structure, and the note on running the helper's tests under Python 3.9\", \"`PROGRESS.md` says the work is implemented on the branch and not merged, lists AD-39 to AD-41, has the three new gotchas and the open question about a real ssh server, and counts 41 decisions\", \"the design's Status line says implemented on the branch\", \"`pixi run pre-commit run --all-files` passes and `pixi run test -q` still ends with `757 passed, 4 skipped`\"], \"modelTier\": \"mechanical\"}\n```",
       "blockedBy": [
         8
@@ -89,5 +89,5 @@
       ]
     }
   ],
-  "lastUpdated": "2026-11-28T21:44:32Z"
+  "lastUpdated": "2026-11-28T22:00:03Z"
 }
