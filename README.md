@@ -5,10 +5,10 @@ the source drive, the original `rsync` deletes the old path on the backup drive
 and re-transfers the (often huge) file from scratch. `irsync` avoids that by
 keeping an inode snapshot at the root of the source tree, comparing it against
 a fresh snapshot on each run, and replaying just the moves/renames atomically
-on the backup tree before invoking `rsync` for the actual content delta. The
-replay needs a local backup: on a remote destination (`host:/path`) a moved
-file is deleted and sent again, and the preview says so. When no source
-changes are detected at all, the backup drive is never accessed.
+on the backup tree before invoking `rsync` for the actual content delta. On a
+remote destination (`host:/path`) the replay runs a small helper over ssh,
+which needs Python 3.9 or later there. When no source changes are detected at
+all, the backup drive is never accessed.
 
 ## Installation
 
@@ -41,6 +41,11 @@ irsync /mnt/data /mnt/data_backup --yes
 # Force a full rsync run even when the snapshot says nothing changed.
 irsync /mnt/data /mnt/data_backup --yes --force
 
+# Back up to another machine over ssh. Renames are replayed there by a small
+# helper that irsync sends with each run: the remote needs Python 3.9 or
+# later, and nothing is installed on it.
+irsync /mnt/data backup@nas:/srv/backups/data --yes
+
 # Also back up what is normally skipped (.Trash-*, .cache,
 # unfinished_downloads). This always runs rsync, changed or not. To a
 # local backup the preview lists those names too, checked against the
@@ -56,6 +61,34 @@ irsync /mnt/data /mnt/data_backup --no-snapshot
 ```
 
 Everything above works on plain paths and needs no configuration at all.
+
+## Remote destinations
+
+With `host:/path` or `user@host:/path` as the destination, irsync replays
+moves on the remote backup through a small helper. A run that needs it starts
+`python3` on the remote over ssh and sends the helper on standard input.
+Nothing is installed on the remote and nothing is left there.
+
+- **What the remote needs.** Python 3.9 or later as `python3`, and an ssh
+  login that may run it. irsync uses your `ssh` with your config, keys and
+  known hosts, plus `--ssh-port` and `--ssh-key` if you pass them; the helper
+  and rsync connect the same way. ssh gets no terminal from irsync, so the key
+  has to work without a passphrase prompt (an agent, or a key without one).
+- **What the helper can do.** Inside the backup it looks at entries, creates
+  folders and renames. It cannot delete, cannot overwrite, and cannot read or
+  write file contents; it never follows a symlinked folder. No file name is
+  ever passed to a remote shell, and nothing the remote sends back is printed
+  unescaped.
+- **When it runs.** Only when a run has moves to replay, or has to check what
+  the backup holds under the names irsync normally skips. A run with nothing
+  to do does not contact the remote at all.
+- **When it cannot run.** The run stops with exit code 2 before changing
+  anything, and says why. `--no-remote-helper` goes on without it; see
+  [Safety](#safety).
+
+The destination path is used as you type it: absolute, relative to the remote
+login directory, or `~/...`. A path beginning with `~otheruser` and rsync's
+daemon syntax (`host::module`) get no helper.
 
 ## Configuration
 
@@ -234,13 +267,19 @@ the destination, and irsync would exit 0 and call it a successful backup.
   and copied (under `--no-exclude`, a stale copy at the old path is also
   listed as deleted). If that look fails for any reason other than the file
   not being there (permission denied, an I/O error), the run refuses with
-  exit code 2 before writing anything.
-- **A remote destination gets no renames.** Moves are replayed only on a
-  local destination. With `host:/path` as the destination, anything moved or
-  renamed is listed as deleted and created, because rsync deletes it there
-  and sends it again, and a note in the preview says so. Those entries count
-  toward the more-than-half check above, so a large rename to a remote
-  destination is refused until you pass `--allow-massive-delete`.
+  exit code 2 before writing anything. A remote backup is looked at the same
+  way, through the helper.
+- **A remote destination cannot run irsync's helper.** When a run to
+  `host:/path` has moves to replay, or has to look at the backup, and the
+  remote cannot run the helper (no `python3`, one older than 3.9, an ssh key
+  that only permits rsync), irsync refuses with exit code 2 before writing
+  anything. `--no-remote-helper` runs without it: anything moved or renamed
+  is then listed as deleted and created, because rsync deletes it there and
+  sends it again, and a note in the preview says so. Those entries count
+  toward the more-than-half check above, so a large rename is refused until
+  you also pass `--allow-massive-delete`. A remote that cannot be reached, or
+  whose login shell prints text before the helper answers, is refused too;
+  rsync does not work there either.
 - **`--dry-run` changes nothing.** Honored on both the normal (snapshot)
   path and `--no-snapshot`: irsync shows what rsync would do and exits 0
   without touching the destination or persisting a snapshot, on either
@@ -279,14 +318,17 @@ the prompt (130).
 
 ```
 src/irsync/
-  paths.py          # is_rsync_remote, ensure_local_dir, with_trailing_slash
+  paths.py          # is_rsync_remote, split_remote, check_remote, ensure_local_dir
+  ssh.py            # the one ssh command line, for rsync's -e and for the helper
   display.py        # display_name — file names made safe to print in previews
   snapshot.py       # snapshot_tree, write_snapshot, read_snapshot, SNAPSHOT_FILENAME
   statx.py          # ctypes statx(2) wrapper — inode birth time (btime)
   preflight.py      # mount / empty-source / nonempty-dest / rsync-present guards
   diff.py           # compute_changes, plan_directory_moves (cycle-safe)
-  replay.py         # apply_moves — atomic os.rename on the dest tree
-  destination.py    # Destination, LocalDestination — look at the backup, rename on it
+  replay.py         # plan_replay, tally, apply_moves — the renames, planned and counted
+  dest_helper.py    # every filesystem operation on a backup; also sent to a remote one
+  remote.py         # the remote command, what is sent to it, and the reply grammar
+  destination.py    # Destination, LocalDestination, RemoteDestination
   baseline.py       # what a baseline may claim about the backup under excluded names
   rsync_runner.py   # build_rsync_command, run_dry_run, run_real_sync
   options.py        # Options dataclass, drivecfg-backed resolve_endpoints/resolve_source
@@ -306,6 +348,17 @@ pixi run lint         # ruff check
 pixi run format       # ruff format
 pixi run typecheck    # mypy --strict
 pixi run pre-commit run --all-files
+```
+
+irsync needs Python 3.12, but the helper it sends to a remote backup
+(`src/irsync/dest_helper.py`) has to run on Python 3.9. The tests that run the
+helper as a remote would use the interpreter named by
+`IRSYNC_TEST_HELPER_PYTHON`, by default their own. CI's `helper-floor` job
+sets it to a 3.9; locally:
+
+```bash
+pixi exec --spec "python=3.9.*" python -c "import sys; print(sys.executable)"
+IRSYNC_TEST_HELPER_PYTHON=<the path it printed> pixi run test
 ```
 
 ### `drivecfg` on PyPI

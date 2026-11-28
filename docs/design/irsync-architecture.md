@@ -16,8 +16,9 @@ brutally expensive.
 snapshots the source tree's per-inode metadata
 `(dev, ino, type, nlink, size, mtime_ns, btime_ns, path)`, diffs that against the
 previous snapshot stored at `<src>/.irsync_snapshot.jsonl`, and **replays the
-detected moves on the dest tree using `os.rename` before invoking rsync**. rsync
-then only has to move new/changed bytes, not re-copy renamed files.
+detected moves on the dest tree with renames before invoking rsync**, on a
+local backup in the same process and on a remote one through a helper run over
+ssh. rsync then only has to move new/changed bytes, not re-copy renamed files.
 
 ## Algorithm / data flow
 
@@ -31,15 +32,19 @@ A single run proceeds as follows:
    creations, and deletions. Rows under a path rsync's exclude list skips are
    dropped from both snapshots first, so the diff covers exactly what rsync
    transfers (AD-32).
-   A baseline row under a default-excluded name is a hint: the local backup is
-   asked what it holds there before the diff (AD-36). A remote destination
+   A baseline row under a default-excluded name is a hint: the backup is
+   asked what it holds there before the diff (AD-36), a remote one through
+   the helper (AD-39). A remote destination run with `--no-remote-helper`
    cannot be asked, and its diff reports no moves (AD-37).
-3. **Replay detected moves on the dest.** `apply_moves` performs the dir/file
-   renames on the dest tree with `os.rename` (no-clobber guard, cross-device
-   pre-flight refusal) **before** rsync runs, so rsync sees files already in
-   their new locations.
-   The orchestrator reaches it through `LocalDestination.replay` (AD-38); a
-   remote destination gets no replay.
+3. **Replay detected moves on the dest.** The renames are planned locally
+   (`plan_replay`) and carried out on the dest tree by `dest_helper` (nothing
+   overwritten, no symlinked directory followed, a cross-filesystem check
+   before the first rename; AD-40) **before** rsync runs, so rsync sees files
+   already in their new locations.
+   The orchestrator reaches it through `Destination.replay` (AD-38): in this
+   process for a local destination, over ssh for a remote one (AD-39). When
+   the diff has moves, a remote destination is first asked whether it can
+   replay them, before the preview lists any (AD-41).
 4. **Invoke rsync.** rsync transfers the remaining new/changed content, with the
    three reserved-namespace files anchored-excluded.
 5. **Persist a fresh snapshot.** After a successful rsync, the new snapshot is
@@ -51,7 +56,8 @@ changes at all, the run short-circuits before any dest access. This invariant is
 AD-2, and AD-22 closed a pass-10 hole (early dest tempfile cleanup) that was
 secretly waking the backup drive on every run. The one exception is a
 `--no-exclude` run, which always reaches rsync (AD-35).
-Looking at the backup (AD-36) happens only on a run that reaches it anyway.
+Looking at the backup (AD-36) happens only on a run that reaches it anyway,
+and a run with nothing to do starts no ssh to a remote one.
 
 ## Package layout
 
@@ -59,49 +65,58 @@ Looking at the backup (AD-36) happens only on a run that reaches it anyway.
 
 | Module | Responsibility |
 |---|---|
-| `__init__.py` | `__version__ = "0.1.3"` |
+| `__init__.py` | `__version__` |
 | `__main__.py` | `python -m irsync` entry; calls `cli.main()` |
-| `cli.py` | `_build_parser` (argparse: positional `SOURCE` / `DESTINATION`, the safety overrides `--allow-unmounted`, `--require-mount`, `--allow-nonempty-dest`, `--allow-empty-source`, `--allow-massive-delete`, `--force`, the modes `--no-snapshot`, `--snapshot-only`, `--dry-run`, `--yes`, and `--config`, `--ssh-port`, `--ssh-key`, `--no-exclude`, `--debug`, `--version`) and `main`. Rejects `--force` + `--no-snapshot` and `--allow-massive-delete` + `--no-snapshot` at parse time (each flag is a no-op there), and a bad `--ssh-port` / `--ssh-key`. Loads the drive config lazily: only when `needs_drive_config` says the arguments need one, or `--config` is given, or the run is `--snapshot-only` with no destination (the config is consulted in case it names the source, and a discovery that finds none is tolerated); once a load is attempted, a config the arguments require that discovery cannot find, a missing explicit config (`--config`, `$DRIVECFG_CONFIG`) and any broken config are all refused with exit 2, and a plain `irsync SRC DEST` never attempts discovery. Dispatches `ALL` to `run_all_backups`, anything else to `run_backup`, and turns the refusal exceptions into exit 2 |
-| `options.py` | `Options` dataclass (`base_dir`, the mount-gate root, defaulting to `/media/<home-directory name>`; `drive_config`; `exclude_dirs`, defaulting to `.Trash-*`, `.cache`, `unfinished_downloads`; `max_errors`). The layout is never hardcoded: drive ids, named endpoints and the `ALL` order come from a `drivecfg.DriveConfig` via `Options.from_drive_config` (`Options.all_backups` is its `backup_order`), or `Options.without_drive_config` for a plain-path run. `ALL_ARG`; `needs_drive_config` (decides from the argument text alone whether a config is required); `resolve_source` (a source with no destination, for `--snapshot-only`: a configured name wins, otherwise a literal directory); `resolve_endpoints` maps raw CLI args to an `Endpoints` `(source, dest, source_is_remote, dest_is_remote)`. Every shorthand fails closed with `ValueError` when no loaded config defines it |
-| `paths.py` | `is_rsync_remote`, `ensure_local_dir`, `with_trailing_slash` |
+| `cli.py` | `_build_parser` (argparse: positional `SOURCE` / `DESTINATION`, the safety overrides `--allow-unmounted`, `--require-mount`, `--allow-nonempty-dest`, `--allow-empty-source`, `--allow-massive-delete`, `--force`, the modes `--no-snapshot`, `--snapshot-only`, `--dry-run`, `--yes`, and `--config`, `--ssh-port`, `--ssh-key`, `--no-remote-helper`, `--no-exclude`, `--debug`, `--version`) and `main`. Rejects `--force` + `--no-snapshot` and `--allow-massive-delete` + `--no-snapshot` at parse time (each flag is a no-op there), and a bad `--ssh-port` / `--ssh-key`. Loads the drive config lazily: only when `needs_drive_config` says the arguments need one, or `--config` is given, or the run is `--snapshot-only` with no destination (the config is consulted in case it names the source, and a discovery that finds none is tolerated); once a load is attempted, a config the arguments require that discovery cannot find, a missing explicit config (`--config`, `$DRIVECFG_CONFIG`) and any broken config are all refused with exit 2, and a plain `irsync SRC DEST` never attempts discovery. Dispatches `ALL` to `run_all_backups`, anything else to `run_backup`, and turns the refusal exceptions into exit 2 |
+| `options.py` | `Options` dataclass (`base_dir`, the mount-gate root, defaulting to `/media/<home-directory name>`; `drive_config`; `exclude_dirs`, defaulting to `.Trash-*`, `.cache`, `unfinished_downloads`; `max_errors`). The layout is never hardcoded: drive ids, named endpoints and the `ALL` order come from a `drivecfg.DriveConfig` via `Options.from_drive_config` (`Options.all_backups` is its `backup_order`), or `Options.without_drive_config` for a plain-path run. `ALL_ARG`; `needs_drive_config` (decides from the argument text alone whether a config is required); `resolve_source` (a source with no destination, for `--snapshot-only`: a configured name wins, otherwise a literal directory); `resolve_endpoints` maps raw CLI args to an `Endpoints` `(source, dest, source_is_remote, dest_is_remote)` and refuses a remote endpoint whose user or host begins with `-` (`paths.check_remote`, AD-39). Every shorthand fails closed with `ValueError` when no loaded config defines it |
+| `paths.py` | `is_rsync_remote`, `split_remote` (`[user@]host` and the path as typed), `check_remote` (refuses a user or host that ssh would read as an option), `ensure_local_dir`, `with_trailing_slash` |
+| `ssh.py` | How irsync starts ssh, in one place: `ssh_program` (`ssh` with the user's `-p` and `-i`, nothing else) and `rsync_rsh` (the same as the string for rsync's `-e`), so rsync's connection and the helper's cannot differ (AD-39) |
 | `display.py` | `display_name`: renders a file name or path so it is safe to print and unambiguous, escaping undecodable bytes, controls, format and separator characters, and backslashes (AD-34) |
 | `snapshot.py` | `snapshot_tree` (iterative walk, `lstat`-based, xdev-aware; raises `FileNotFoundError` / `NotADirectoryError` for a bad root); `Row` TypedDict `(dev, ino, type, nlink, size, mtime_ns, btime_ns, path)` and `Header`; `RowType` / `ROW_TYPES`, the one definition of the row type tags (`f`, `d`, `l`, `o`), used by row validation and by the diff; `write_snapshot`/`read_snapshot` (provenance header + row validation, streaming read, `surrogateescape` encoding; `read_snapshot` still parses the legacy headerless format, whose writer `write_jsonl` and reader `read_jsonl` were removed unused in the 2026-08-01 hygiene pass); shared `_validate_row` helper; `SnapshotMismatch` (the header names a different source root) and `SnapshotCorrupt` (a `ValueError` subclass: a path that is not a regular file, no rows, a malformed or non-object line, a missing key, an unknown type tag, a wrongly typed value, or a malformed path — the whole snapshot is refused rather than partially trusted); reserved-namespace constants `SNAPSHOT_FILENAME = ".irsync_snapshot.jsonl"`, `LOCKFILE_NAME = ".irsync.lock"`, `SNAPSHOT_TEMPFILE_PREFIX = ".irsync-snap-"` and `is_reserved_root_name`, the predicate over them that the snapshot walk and `preflight.py` share |
 | `statx.py` | ctypes wrapper around Linux `statx(2)` for `btime_ns`; returns `-1` when unavailable (non-Linux, no statx, FS without btime, dangling path) so the caller falls back to the size+mtime gate |
 | `diff.py` | `NodeInfo`, `index_by_inode`, `compute_moves` (returns `(dir_moves, file_moves, consumed_keys)`), `prune_redundant_dir_moves`, `plan_directory_moves` (cycle-safe via random temp suffix), `Changes` dataclass `(dir_moves, file_moves, modified, created, deleted)`, `compute_changes` (public API). Move gate: require size + `mtime_ns` match; if both sides have `btime_ns >= 0`, also require `btime_ns` match. `created`/`deleted` filter includes types `l` and `o`; type-change at same path is emitted as both deleted+created. `same_file` is the one identity check (AD-3, AD-13), shared with `baseline.py`; `compute_changes(detect_moves=False)` reports a path change as deleted and created (AD-37). |
-| `replay.py` | `apply_moves(dir_moves, file_moves, dest_root) -> ReplayResult`; pure `os.rename`, no-clobber guard, skips a move through a symlinked directory in the backup (`_through_symlink`, AD-9), refuses EXDEV; `CrossDeviceMoveError` + `_preflight_check_xdev` stats every planned src/dst path against `dest_root.st_dev` before any rename runs |
-| `destination.py` | What irsync may ask of a backup (AD-38): the `Destination` protocol (`look(paths)`, `replay(dir_moves, file_moves)`); `LocalDestination` (`look` by `lstat` under the resolved root, never following a symlinked directory below it, one `lstat` per directory on the way, no access for no paths; `replay` through `apply_moves`); `Seen` (type, size, mtime of one entry); `DestinationUnreadable` (a lookup failed for a reason other than absence) |
+| `replay.py` | The planning, which is pure: `plan_replay(dir_moves, file_moves) -> ReplayPlan` (the paths to check, then the renames in order: directories first, by way of temporary names for a cycle, then files with each old path rewritten for a renamed parent) and `tally` (counts and logs how the steps ended, as a `ReplayResult`). `apply_moves(dir_moves, file_moves, dest_root)` plans and has `dest_helper.run_steps` carry the plan out on a local root, turning its errors into `CrossDeviceMoveError` and path-naming `OSError`s (`os_error`) |
+| `dest_helper.py` | Every filesystem operation irsync performs on a backup (AD-40): `look` and `run_steps`, on paths as bytes, opening each directory relative to the one before with `O_NOFOLLOW`, renaming with `renameat2(RENAME_NOREPLACE)` where the kernel has it; `serve` reads one request and writes one reply. Standard library only, nothing imported from irsync, runs on Python 3.9 (`MIN_PYTHON`): a local destination calls it in this process and a remote one is sent its source |
+| `remote.py` | Reaching a remote backup (AD-39): `REMOTE_COMMAND` (the one constant a remote shell parses), `preamble` and `program` (what precedes every request on standard input), `encode_request`, `helper_command` (ssh's argument list), `call` (starts ssh in its own session, feeds it, checks the reply line by line against the grammar and stops at the first that fails), `Reply`, and the failures `HelperUnavailable`, `Unreachable` and `NotUnderstood` (all `RemoteFailure`) |
+| `destination.py` | What irsync may ask of a backup (AD-38): the `Destination` protocol (`ready()`, `look(paths)`, `replay(dir_moves, file_moves)`); `LocalDestination` (through `dest_helper` in this process; `look` never follows a symlinked directory below the root, examines a missing folder once, and touches nothing for no paths; `replay` through `apply_moves`); `RemoteDestination` (the same answers and the same plan through `remote.call`, one ssh per call that needs the remote, none for nothing to ask or rename; a `hello` for `ready()` unless a look already proved the helper); `Seen` (type, size, mtime of one entry); `DestinationUnreadable` (a lookup failed for a reason other than absence) |
 | `baseline.py` | What a baseline may say about the backup under the default-excluded names (AD-36), with no I/O: `split_hints`, `holds` (rsync's quick check: size and whole-second mtime), `checked_rows` (hints replaced by what the destination holds), `moved_out_candidates` (the hints a run with the excludes asks about) |
-| `rsync_runner.py` | `build_rsync_command` (anchored excludes for the three reserved-namespace files), `exclude_matcher` (the same exclude list as a path predicate, so the diff leaves out what rsync skips; AD-32), `run_dry_run`, `run_real_sync` (streams stderr live; `start_new_session=True`; routes cancellation through `os.killpg(getpgid(pid), SIGTERM/SIGKILL)` so ssh children die with rsync; installs a scoped SIGTERM handler that raises `KeyboardInterrupt` so cleanup fires on cron timeout) |
-| `backup.py` | Orchestrator: `run_backup` checks that rsync is available (unless `--snapshot-only`), resolves endpoints, runs the mount gates (AD-24, AD-29), acquires `_source_lock` for a local source (AD-8), and dispatches `_run_backup_for_endpoints` / `_run_snapshot_only`; `_run_backup_for_endpoints` runs the snapshot, diff, replay, rsync, persist pipeline and hosts the refusal guards — a corrupt snapshot (`SnapshotCorrupt`, refused per drive with exit 2 — AD-4), the catastrophic-delete ratio (AD-6, `CATASTROPHIC_DELETE_RATIO`), a non-empty destination with no baseline (AD-25), and an empty source with no baseline (AD-28) — skips the no-change short-circuit under `--no-exclude` and opens that run's preview with a note (AD-35), and hands `--no-snapshot` or a remote source to `_run_rsync_only`, which always runs the dry-run (so `--no-snapshot --yes` prints to stdout for cron auditability) and honors `--dry-run` (AD-30). Exit codes `EXIT_REFUSED` (2), `EXIT_LOCK_HELD` (75), `EXIT_ABORTED` (130). Previews: `_emit_preview` is the one place that pages when interactive and prints under `--yes` (AD-7), with `_show_preview` / `_format_preview` for a `Changes`, `_format_first_run_preview`, `_dry_run_preview`, and `_page_output` (`less` with `start_new_session=True`); `_confirm_or_abort`. Also `_atomic_write_snapshot` (fsyncs tempfile before `os.replace`), `_persist_snapshots` (dest first, then src — AD-15), `_cleanup_orphan_tempfiles` (scans both src and dest; dest call deferred until `apply_moves` — AD-22), and `run_all_backups` (an unmounted source is a skip; a failing drive, including one refused by a guard such as a corrupt snapshot, counts as one error and the batch carries on, until `max_errors` errors stop it; any other exception from one drive is logged with its traceback and counted the same way, except `RsyncUnavailable` — AD-33). Catches `CrossDeviceMoveError` around `apply_moves`. `_plan_changes` builds the diff's inputs: it asks the destination about baseline rows under the default-excluded names (AD-36) and, for a remote destination, turns moves into deletions and creations (AD-37). |
+| `rsync_runner.py` | `build_rsync_command` (anchored excludes for the three reserved-namespace files; `-e` from `ssh.rsync_rsh`), `exclude_matcher` (the same exclude list as a path predicate, so the diff leaves out what rsync skips; AD-32), `run_dry_run`, `run_real_sync` (streams stderr live; `start_new_session=True`; routes cancellation through `os.killpg(getpgid(pid), SIGTERM/SIGKILL)` so ssh children die with rsync; installs a scoped SIGTERM handler that raises `KeyboardInterrupt` so cleanup fires on cron timeout) |
+| `backup.py` | Orchestrator: `run_backup` checks that rsync is available (unless `--snapshot-only`), resolves endpoints, runs the mount gates (AD-24, AD-29), acquires `_source_lock` for a local source (AD-8), and dispatches `_run_backup_for_endpoints` / `_run_snapshot_only`; `_run_backup_for_endpoints` runs the snapshot, diff, replay, rsync, persist pipeline and hosts the refusal guards — a corrupt snapshot (`SnapshotCorrupt`, refused per drive with exit 2 — AD-4), the catastrophic-delete ratio (AD-6, `CATASTROPHIC_DELETE_RATIO`), a non-empty destination with no baseline (AD-25), and an empty source with no baseline (AD-28) — skips the no-change short-circuit under `--no-exclude` and opens that run's preview with a note (AD-35), and hands `--no-snapshot` or a remote source to `_run_rsync_only`, which always runs the dry-run (so `--no-snapshot --yes` prints to stdout for cron auditability) and honors `--dry-run` (AD-30). Exit codes `EXIT_REFUSED` (2), `EXIT_LOCK_HELD` (75), `EXIT_ABORTED` (130). Previews: `_emit_preview` is the one place that pages when interactive and prints under `--yes` (AD-7), with `_show_preview` / `_format_preview` for a `Changes`, `_format_first_run_preview`, `_dry_run_preview`, and `_page_output` (`less` with `start_new_session=True`); `_confirm_or_abort`. Also `_atomic_write_snapshot` (fsyncs tempfile before `os.replace`), `_persist_snapshots` (dest first, then src — AD-15), `_cleanup_orphan_tempfiles` (scans both src and dest; dest call deferred until `apply_moves` — AD-22), and `run_all_backups` (an unmounted source is a skip; a failing drive, including one refused by a guard such as a corrupt snapshot, counts as one error and the batch carries on, until `max_errors` errors stop it; any other exception from one drive is logged with its traceback and counted the same way, except `RsyncUnavailable` — AD-33). Catches `CrossDeviceMoveError` around the replay. `_plan_changes` builds the diff's inputs: it asks the destination about baseline rows under the default-excluded names (AD-36) and, for a remote destination run with `--no-remote-helper`, turns moves into deletions and creations (AD-37). A remote destination is otherwise a `RemoteDestination`: before the preview its `ready()` is called when the diff has moves, and `_refuse_not_ready` words the three refusals (AD-41); a replay that does not finish stops the run before rsync. |
 | `preflight.py` | Identity checks that run before irsync writes anything: `mount_gate_root` and `check_mounted` (the mountpoint gate under `base_dir`, with a `role` that raises `SourceNotMounted` or `DestinationNotMounted`, both subclasses of `EndpointNotMounted`; remotes and `base_dir` itself are exempt — AD-24, AD-29); `top_level_names` (a root's names, irsync's own left out); `foreign_dest_entries` (destination-root entries that are not irsync's own, `UnsafeDestination` when the destination cannot be listed — AD-25); `split_top_level` / `TopLevelSplit` (a destination's top-level names grouped as kept by rsync's excludes, also on the source, or deleted by a real run — AD-25); `source_root_is_empty` and `fresh_snapshot_is_empty` (the empty-source guard on the `--no-snapshot` and snapshot paths — AD-28); `check_rsync_available` (`RsyncUnavailable`). Reserved-name filtering goes through `snapshot.is_reserved_root_name` |
 
 ### `tests/`
 
 | File | Contents |
 |---|---|
-| `conftest.py` | Shared fixtures and helpers: `make_tree` (random trees with unique file sizes), `make_options` (factory building `Options` from a tmp_path-rooted drive config), `basic_options` (that factory's defaults), `write_drive_config` (writes a `drives.toml` of invented drive ids under a root), `cli_args` (the argparse `Namespace` the orchestrator expects, with overrides), `subprocess_pythonpath` (the `PYTHONPATH` a `python -m irsync` subprocess needs), `tree_signature`, `inode_for`; the invented ids `DRIVE_IDS`, `SOURCE_DRIVE`, `BACKUP_DRIVE`. `remote_host` puts a stand-in `ssh` first on `PATH` so that `host:/path` reaches this machine, and skips where rsync cannot be driven that way. |
-| `test_paths.py` | path-helper coverage |
+| `conftest.py` | Shared fixtures and helpers: `make_tree` (random trees with unique file sizes), `make_options` (factory building `Options` from a tmp_path-rooted drive config), `basic_options` (that factory's defaults), `write_drive_config` (writes a `drives.toml` of invented drive ids under a root), `cli_args` (the argparse `Namespace` the orchestrator expects, with overrides), `subprocess_pythonpath` (the `PYTHONPATH` a `python -m irsync` subprocess needs), `tree_signature`, `inode_for`; the invented ids `DRIVE_IDS`, `SOURCE_DRIVE`, `BACKUP_DRIVE`. `remote_host` puts a stand-in `ssh` first on `PATH` so that `host:/path` reaches this machine, with a `python3` for the helper, and skips where rsync cannot be driven that way; `remote_python` replaces that `python3` (a remote without Python, one that prints at login); `ssh_calls` lists what the stand-in was asked to run. `HELPER_PYTHON` is the interpreter that plays the remote's `python3`, from `IRSYNC_TEST_HELPER_PYTHON` (a 3.9 in CI's `helper-floor` job). |
+| `test_paths.py` | path-helper coverage, incl. `split_remote` and `check_remote`: a user or host beginning with `-` is refused in the reading irsync's own ssh is given (before the first colon) and in rsync's (a host in brackets, an `rsync://` URL in any letter case, the user at the last `@`), legitimate spellings stay accepted, and the rule is compared with what the real rsync hands a stand-in `ssh` |
+| `test_ssh.py` | `ssh_program` and `rsync_rsh`: the user's port and key and nothing else, the string rsync splits back into the same arguments, and `build_rsync_command` using it |
 | `test_display.py` | `display_name`: undecodable bytes, ASCII and other controls, format and separator characters, backslash doubling, ordinary names unchanged |
 | `test_snapshot.py` | snapshot round-trip (incl. `SnapshotCorrupt` for malformed or non-object lines, missing keys and invalid types, a file with no rows, wrongly typed values, paths irsync could not have written, a snapshot path that is a directory or FIFO; dotted names still valid; non-UTF-8 round-trip, streaming read, depth-1500 walk) |
 | `test_diff.py` | diff/move detection (incl. symlink add/delete/replace, NFS-sim via real `snapshot_tree` + forged row, real rename, type-"o" add/delete, type-change at same path, real-syscall kernel inode reuse — skips where btime collapses to mtime) |
-| `test_replay.py` | `apply_moves` behavior (incl. moves through a symlinked directory skipped, a symlinked destination root still replayed) |
-| `test_destination.py` | `LocalDestination` on real files: types, absence, a missing root, a symlinked folder not followed, a symlinked root followed, an unreadable folder, no access for no paths, one lookup for a missing folder, replay |
+| `test_replay.py` | `apply_moves` behavior (incl. moves through a symlinked directory skipped, a symlinked destination root still replayed), `plan_replay` and `tally`, and the four faults the helper fixed, each failing on the code before it: a folder swapped for a symlink during the replay, a file where a parent should be, a renamed symlink to another filesystem, a stale symlinked folder to another filesystem |
+| `test_dest_helper.py` | The helper's rules on real trees (AD-40): `look` (order, absence, symlinked folders, a folder that can be searched but not listed, bad paths, one lookup for a missing folder, one walk per folder, three descriptors at most, none left open) and `run_steps` (every outcome and their order, nothing overwritten by the kernel or by the fallback, a link put in place after the walk or where a parent is being made, a source that vanishes, the cross-filesystem check through `_device`, a failing step) |
+| `test_helper_wire.py` | The helper as a remote runs it, by starting `HELPER_PYTHON` with the loader and crafted bytes: each request and its reply, names as bytes, the root as typed (relative, `~`), a request cut short at every byte and malformed ones changing nothing, the remote command through each login shell installed (sh, bash, dash, zsh, fish, tcsh), a module planted where the command starts, a Python too old, and the helper standing alone (parses as 3.9, imports only the standard library, uses only the pinned `os` calls) |
+| `test_remote.py` | `helper_command`; the reply grammar (`read_reply`: every line, lines outside it, too many items, an over-long line left unread, a number too large to be an errno, output that ends early); `call` against the real helper and against fake remotes: no Python, a Python too old, ssh failing, a whole reply before a bad exit, text before the first line escaped, a reply that ends early, bytes that never make a line (what a key whose forced command is `rsync --server` sends), a remote that never stops talking, one that never reads |
+| `test_destination.py` | `LocalDestination` on real files: types, absence, a missing root, a symlinked folder not followed, a symlinked root followed, an unreadable folder, no access for no paths, one lookup for a missing folder, paths asked folder by folder, replay. `RemoteDestination` through the stand-in ssh: the same answers and the same replay as a local destination, a relative root, an unreadable folder or root naming the remote path, no ssh for nothing to do, `ready()` connecting once, a remote without Python, endpoints the helper cannot serve; and crafted replies mapped to what a local destination raises |
 | `test_baseline.py` | `split_hints`, `holds` (both edges of the whole second), the 2026-11-25 design's section 1 table through `compute_changes`, `moved_out_candidates`, and the invariant that a run with the excludes lists nothing under an excluded name |
 | `test_excluded_names.py` | end to end with the real rsync and a local destination (AD-36): the reproduced cases 1 to 4, folders moved out, the whole-second rule against rsync itself, a backup that cannot be read, the note, and no lookup without a file moved out |
-| `test_remote_destination.py` | end to end to a remote destination through `remote_host` (AD-37): moves listed as deleted and created, the note and the warning, the >50% guard and its added sentence, `--no-exclude` leaving the excluded names out of the lists |
+| `test_remote_destination.py` | end to end to a remote destination through `remote_host`. With the helper (AD-39): a renamed folder and a moved file renamed on the remote with their inodes kept, the helper using the user's port and key, a large rename replayed, `--no-exclude` listing what the remote holds, a file moved out of an excluded folder renamed, no ssh for a run with nothing to do, only rsync for a run without moves, `--dry-run`, relative and `~/` destinations. Not ready (AD-41): no Python (with a move, and under `--no-exclude`), unreachable, a shell that prints at login, a replay that does not finish. With `--no-remote-helper` (AD-37): moves listed as deleted and created, the note and the warning, the >50% guard and its added sentence, `--no-exclude` leaving the excluded names out of the lists. A host that looks like an option refused before any process starts |
 | `test_rsync_runner.py` | rsync invocation + subprocess isolation (incl. `start_new_session`, KeyboardInterrupt-during-stream, killpg-on-cancel, SIGTERM handler installed/restored/raises), and `exclude_matcher` checked against what real rsync copies |
 | `test_options.py` | config-backed endpoint resolution (drive ids and named endpoints from an invented-id `drivecfg` config, plain paths, remotes), `Options` without a config, `all_backups` from `backup_order`, `needs_drive_config`'s rules, `resolve_source` |
 | `test_preflight.py` | pre-flight identity checks: `mount_gate_root`, `check_mounted` (exemptions, `role`-specific exceptions), `foreign_dest_entries`, `split_top_level` (exclude-first grouping, `--no-exclude`, exact name matching), `source_root_is_empty`, `fresh_snapshot_is_empty`, `check_rsync_available` |
 | `test_cli.py` | end-to-end `python -m irsync` runs plus in-process `main` calls: flag validation (incl. parse-time rejection of `--force --no-snapshot` and `--allow-massive-delete --no-snapshot`), lazy config loading (no config for plain paths, `--config`, `--snapshot-only` fallbacks, broken-config refusals), and help text |
 | `test_main.py` | `python -m irsync` exit-code propagation: a stubbed `main` return value becomes the process exit status, and an unstubbed held-lock run exits 75 |
-| `test_backup.py` | orchestrator coverage (incl. persist ordering, dest orphan cleanup, pager session detachment, dest-untouched-on-no-change, fsync-before-replace ordering, a corrupt snapshot refusing only its own drive, a snapshot path outside the tree refused with files outside the backup untouched, a source symlink replaced by a directory writing nothing outside the backup, an `ALL` run surviving a bad snapshot or an unexpected per-drive error while missing rsync still stops it, excluded paths left out of the diff: trash moves, restores, an emptied trash, `--no-exclude`; `--no-exclude` reaching rsync on an unchanged source, its preview note, and the short-circuit kept for an empty exclude list) |
+| `test_backup.py` | orchestrator coverage (incl. persist ordering, dest orphan cleanup, pager session detachment, dest-untouched-on-no-change, fsync-before-replace ordering, a corrupt snapshot refusing only its own drive, a snapshot path outside the tree refused with files outside the backup untouched, a source symlink replaced by a directory writing nothing outside the backup, an `ALL` run surviving a bad snapshot or an unexpected per-drive error while missing rsync still stops it, excluded paths left out of the diff: trash moves, restores, an emptied trash, `--no-exclude`; `--no-exclude` reaching rsync on an unchanged source, its preview note, and the short-circuit kept for an empty exclude list; a file replaced by a folder of the same name with a file moved into it) |
 | `test_integration.py` | 4 end-to-end tests: umbrella exercising every reproducible bug from passes 1-7 + symlink add/delete + 8 random fuzz moves; cross-device refusal via real preflight; isolated H1 symlink add/delete regression net; `--no-snapshot --yes` audit-trail invariant. Pickers use the 10-attempt no-op retry loops from `make_random_moves.py` |
 
-Total: 520 tests as of 2026-11-26 (432 on 2026-11-23, 425 on 2026-11-22, 381 on
-2026-10-19, 337 at the 2026-10-18 hygiene pass, 168 at the pass-10 migration).
-One of them, the kernel inode-reuse btime test, skips where btime collapses to
-mtime (e.g. tmpfs), so a run reports either 520 passed or 519 passed, 1
-skipped.
+Total: 795 tests with the replay over ssh (design of 2026-11-28); 520 on
+2026-11-26, 432 on 2026-11-23, 425 on 2026-11-22, 381 on 2026-10-19, 337 at the
+2026-10-18 hygiene pass, 168 at the pass-10 migration. Some skip by design: the
+kernel inode-reuse btime test where btime collapses to mtime (e.g. tmpfs), and
+one test per login shell that is not installed (zsh, fish and tcsh on a plain
+Linux machine), so such a run reports 791 passed, 4 skipped, or 792 passed, 3
+skipped when the inode-reuse test runs.
 
 ## Architectural decisions
 
@@ -259,8 +274,17 @@ symlink pointed), and a tampered snapshot can name one (`link/victim.txt`).
 Rsync then transfers the skipped data. Paths are built on the resolved
 `dest_root`, so a destination reached through a symlinked mount point still
 replays.
-The orchestrator reaches it through `LocalDestination.replay` (AD-38). A remote
-destination gets no replay, and its run says so (AD-37).
+The orchestrator reaches it through `LocalDestination.replay` (AD-38).
+
+**Amended 2026-11-28 (AD-40).** `apply_moves` now plans the renames
+(`plan_replay`) and `dest_helper.run_steps` carries them out, for a local
+destination in this process and for a remote one over ssh (AD-39). The symlink
+rule is no longer a check before a rename by path, which a symlink put in place
+between the two defeated: each directory is opened without following links and
+the rename is made relative to the open directories. "Skips a move when the
+destination already exists" is enforced by the kernel on Linux
+(`RENAME_NOREPLACE`). A non-directory where a parent of the new path should be
+is a skipped move, where it used to raise and refuse every run.
 
 ### 10. Cycle-breaking temp names use random suffixes
 
@@ -326,6 +350,15 @@ catches it, logs a clear message, returns code 2, and intentionally does NOT
 persist the snapshot, so a re-run with corrected dest config still uses the
 right baseline.
 
+**Amended 2026-11-28 (AD-40).** The check is `dest_helper`'s, made before the
+first rename on every original path of every planned move, by `lstat` and
+without following a symlink: the entry itself, if it exists, and each directory
+on the way must be on the root's filesystem. So a renamed symlink counts as
+where it lies, not where it points, and a path behind a symlinked directory is
+left out, since its step is skipped anyway; both used to refuse the run, every
+time. A remote destination reports the same refusal (`xdev`). An entry that
+cannot be examined is left to its step, which fails with the precise error.
+
 ### 15. Snapshot persist order: dest first, src second
 
 `_persist_snapshots` writes the **dest snapshot first**, then the source
@@ -359,6 +392,12 @@ process without raising and the cleanup never runs — exactly what left the
 earlier isolation incomplete on cron timeout / `systemctl stop`. The handler is
 restored on exit via try/finally, and installation is skipped on non-main
 threads (`signal.signal` would raise `ValueError` there — defensive).
+
+The helper's ssh (`remote.call`, AD-39) is started the same way, in its own
+session, and its group is ended whenever `call` is left, a reply that breaks the
+grammar included. One consequence holds for both: a process in its own session
+has no terminal, so ssh cannot ask for a passphrase or a password there, and a
+remote endpoint needs a key that works without a terminal prompt.
 
 ### 17. Pager subprocess detachment
 
@@ -786,6 +825,11 @@ AD-36 does not apply: a `--no-exclude` run leaves the excluded names out of the
 lists on both sides and keeps AD-35's original note. What rsync transfers is
 unchanged.
 
+**Amended 2026-11-28 (AD-39, AD-41).** The helper exists. All of the above now
+describes a remote destination run with `--no-remote-helper`, and only that:
+without the flag a remote destination is looked at and renamed on like a local
+one, and a run that needs the helper where it cannot run is refused.
+
 ### 38. One interface for the destination
 
 `destination.Destination` is what irsync may ask of a backup: `look(paths)`,
@@ -799,6 +843,155 @@ symlinked directory below the root, the rule the replay has (AD-9): a path
 behind one is reported as absent. Each directory on the way is examined once,
 so a folder the backup lacks costs one `lstat` whatever lies below it, and
 asking about no path touches nothing.
+
+**Amended 2026-11-28.** `RemoteDestination` is the second implementation
+(AD-39), and both run the same code (AD-40). The interface gained `ready()`,
+which raises unless the destination can be looked at and renamed on: nothing
+for a local one, one `hello` over ssh for a remote one unless a look in the
+same run already proved the helper. The orchestrator holds `None` only under
+`--no-remote-helper`.
+
+### 39. A remote backup is reached by a helper sent over ssh
+
+For a remote destination (`host:/path`) irsync runs one fixed command over
+ssh, `remote.REMOTE_COMMAND` (`python3 -I -c '<loader>'`), and sends
+everything else on its standard input: a preamble that any Python 3 runs and
+the source of `dest_helper.py`, each as long as the number before it says,
+and then one request, which the helper reads to the end of its input. The
+preamble opens the reply with the format and Python versions and stops there
+on a Python older than 3.9.
+
+- **Nothing to keep in step.** Nothing is installed or written on the remote,
+  and the helper is always this irsync's own. So the request and reply format
+  carries no promise of compatibility and may change with any release.
+- **No file name reaches a shell.** The remote command is a constant, the only
+  text a remote shell parses (run through sh, bash, dash, zsh, fish and tcsh).
+  The root and every path travel as bytes ended by a NUL.
+- **Isolated mode.** `-I` keeps the directory the command starts in and every
+  `PYTHON*` variable out of the interpreter. Without it a `ctypes.py` planted
+  in the login directory ran in place of the standard library.
+- **A reply cannot carry anything.** It is ASCII lines of fixed words and
+  numbers, with no file name and no free text. `remote.call` checks each line
+  against the grammar, reads at most 65 bytes of a line and no more items than
+  it asked for, and stops at the first line that fails. The number after
+  `failed`, `xdev` and `root` has at most nine digits, so none can exceed what
+  an errno can be. An item is known by its position and an error by its
+  number, which irsync words itself. What the remote wrote to standard error
+  is shown only on failure: its last line, cut to 200 bytes and escaped
+  (AD-34). A broken or hostile remote can refuse a run or answer a look
+  wrongly about a backup it controls anyway; it cannot name a local path, run
+  anything locally, or write to the terminal.
+- **One ssh command.** `ssh.ssh_program` builds it for rsync's `-e` and for
+  the helper, so both use the same program, port and key; irsync passes no
+  option that relaxes host-key checking. The helper's connection adds `-T -x
+  -a -o ClearAllForwardings=yes` and `--`. A user or host that begins with `-`
+  is refused when the endpoints are resolved, on either side
+  (`paths.check_remote`): rsync 3.4.1 hands such a host to ssh as an option.
+  The check reads the endpoint both ways it reaches ssh: before the first
+  colon, as irsync's own ssh is given it, and as rsync reads it, which strips
+  the brackets of a host such as `[::1]`, takes `rsync://` in any letter case
+  for a URL, and, given `-e`, runs ssh for the daemon forms too. A test
+  compares the rule with what the real rsync hands a stand-in `ssh`.
+- **Its own session**, ended with its whole group (AD-16).
+- **The root** is the text after `host:` as typed: absolute, relative to the
+  directory the remote command starts in (where rsync resolves it too), or
+  below the home directory for `~` and `~/`. `~name` and rsync's daemon syntax
+  are not served; AD-41 applies to them.
+- **Only when needed.** A look when hints must be checked (AD-36), a `hello`
+  before the preview when the diff has moves and no look has proved the helper
+  yet, and the replay: up to three ssh connections in a run where 0.2.0 made
+  one, and none besides rsync's in a run without moves or hints. A run with
+  nothing to do starts no ssh at all (AD-2).
+
+Set aside: irsync installed on the remote, as rsync does with `rsync
+--server` (a second install to keep in step, and a format that must stay
+compatible across versions), and `sftp` or shell tools (OpenSSH's sftp rename
+overwrites, neither can refuse a symlinked directory, and shell commands mean
+quoting every name). An installed helper, for an ssh key locked to one
+command, can be added without a redesign: the helper is one self-contained
+file whose reply opens with a version.
+
+No real ssh server, network or macOS remote had been tried when this was
+written; the design (`docs/superpowers/specs/2026-11-28-replay-over-ssh-design.md`)
+lists what was run and what was not.
+
+### 40. One implementation of what irsync does on a backup
+
+`dest_helper.py` holds every filesystem operation irsync performs on a backup,
+`look` and `run_steps`. `LocalDestination` calls them in this process and
+`RemoteDestination` sends the file's source (AD-39), so a local and a remote
+backup follow the same rules and cannot drift apart. The file is standard
+library only, imports nothing from irsync, takes paths as bytes, and runs on
+Python 3.9 (`MIN_PYTHON`), though irsync itself needs 3.12: ruff's pyupgrade
+rules are off for it, and CI's `helper-floor` job runs the suite with a 3.9 as
+the remote's `python3`.
+
+- **Operations.** Below the root it opens directories, examines entries
+  (`lstat`), creates directories and renames. It has no code that deletes,
+  opens a file, or writes one; a test pins the `os` calls it uses. rsync stays
+  the only thing that deletes or changes a file on a backup.
+- **Paths.** Relative, with no empty, `.` or `..` component. One bad path
+  rejects a whole request before anything is touched, whatever `read_snapshot`
+  already refused (AD-4).
+- **Walking.** Each directory is opened relative to the one before it with
+  `O_DIRECTORY | O_NOFOLLOW` (as `O_PATH` on Linux, so a directory that can be
+  searched but not listed still works), three descriptors at most however
+  deep. The kernel refuses a symlink at every step, so one put in place after
+  an earlier look redirects nothing. The check-then-rename this replaced was
+  defeated by a thread swapping a folder for a symlink: the replayed file
+  landed outside the backup, usually on the first move (reproduced
+  2026-11-28).
+- **Outcomes.** A step ends, the first that applies, as `symlink` (a symlinked
+  directory on the way to the old or the new path), `missing` (the old path,
+  or a directory on the way to it, is not there), `exists` (something is at
+  the new path, or a non-directory sits where one of its parents should be),
+  or `moved`. All but `moved` leave the backup as it was and count as skipped.
+- **No overwrite.** On Linux the rename is `renameat2` with
+  `RENAME_NOREPLACE`, through `ctypes`. Where that is missing or the
+  filesystem lacks it (a local macOS backup, a very old kernel), the helper
+  looks and then renames; a file created at exactly the new name in between
+  could then be replaced, inside the already open directory.
+- **Cross-filesystem check** before the first rename (AD-14).
+- **All or nothing to start.** A request is read whole and checked (header,
+  counts, end marker, every path) before anything is done, so one cut short
+  changes nothing. Once started, a step that fails stops the helper there; the
+  renames made stay, and the next run skips them (AD-9).
+
+Three faults of the earlier `apply_moves` went with it, each reproduced on
+2026-11-28 or before: a file replaced by a folder of the same name, with a file
+moved into it, refused every run (`NotADirectoryError`); a renamed symlink to
+another filesystem, and a move behind a stale symlinked folder to another
+filesystem (an open question since 2026-10-19), were each refused as
+cross-device moves, every time.
+
+### 41. A remote that cannot run the helper refuses the run
+
+When a run needs the helper, for a look or for moves, and it cannot run on the
+remote (no `python3`, one older than 3.9, a key that may only run rsync, a
+`~name` path, daemon syntax), the run exits 2 before the preview with nothing
+written. The message names the reason, what the helper was needed for, and
+`--no-remote-helper`. With that flag the helper is never tried and the run is
+AD-37's in every respect.
+
+irsync takes "the helper cannot run" from two signs together: no whole line
+arrived on standard output, and ssh's exit status is not 255. A key whose
+forced command is `rsync --server` answers with rsync's four-byte greeting,
+which is no line, and status 2, and is refused this way (probed with rsync
+3.4.1 on 2026-11-28; `rrsync` itself was not run).
+
+Two other failures are refused without offering the flag, since rsync fails
+there as well: ssh exiting with 255, its own failure status, before a whole
+reply arrived (it could not connect, or lost the connection), and a reply that
+breaks the grammar (a remote shell that prints text at login). When the replay
+does not finish after the confirmation, the run stops before rsync and keeps
+the snapshot: nothing was deleted, and the next run plans the same moves and
+skips those already made.
+
+Refusing, and not falling back to AD-37 on its own, is the owner's decision
+(2026-11-28): under `--yes` nobody reads the note, and deleting and re-sending
+a moved tree opens the window in which a transfer cut off part-way leaves the
+backup with neither copy. Behaviour change in 0.3.0: a run to a remote
+destination that has moves now needs Python 3.9 there, or the flag.
 
 ## Appendix A — bug catalog
 

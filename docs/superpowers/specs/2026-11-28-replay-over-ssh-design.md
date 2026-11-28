@@ -1,10 +1,11 @@
 # Design: replay moves on a remote backup over ssh
 
 Date: 2026-11-28
-Status: approved by the owner on 2026-11-28 ("approved"). Plan:
-`docs/superpowers/plans/2026-11-28-replay-over-ssh.md`. Amended the same day
-with what writing the plan turned up; each change is listed under "Amended
-while planning" at the end.
+Status: implemented on the branch `replay-over-ssh` (plan:
+`docs/superpowers/plans/2026-11-28-replay-over-ssh.md`); not merged or
+released yet. Approved by the owner on 2026-11-28 ("approved"), and amended
+the same day with what writing the plan turned up; each change is listed
+under "Amended while planning" at the end.
 
 ## Problem
 
@@ -562,3 +563,53 @@ It changed nothing the owner decided. It did sharpen this file:
   last 200 bytes of all of it (section 4).
 - zsh, fish and tcsh were run, and real Python 3.6 to 3.8 against the
   preamble (Verified while designing).
+
+## Amended while implementing (2026-11-28)
+
+Executing the plan turned up places where the code as built differs from
+the text above. Each was decided by the session that executed the plan,
+without the owner, and is listed here for the owner to confirm or reverse.
+The text above is left as approved.
+
+- **Which failure gets message (a)** (section 5, and "Amended while
+  planning"): the code's rule is "no whole line on standard output, and an
+  exit status other than 255", not "nothing at all on standard output". A
+  key whose forced command is `rsync --server` answers with rsync's
+  four-byte greeting, which is no line, and exits with status 2 (probed
+  with rsync 3.4.1). Under the stricter wording it would get message (c),
+  which blames a login banner and does not name `--no-remote-helper`.
+- **A host that begins with `-`** (sections 3 and 7): the refusal reads
+  the endpoint both ways it reaches ssh. rsync strips the brackets of a
+  host such as `[::1]`, takes `rsync://` in any letter case for a URL and,
+  given `-e`, runs ssh for the daemon forms too. The plan's check looked
+  only before the first colon, so `[-oProxyCommand=...]:/x` and
+  `rsync://-oProxyCommand=.../m` reached ssh as an option (reproduced with
+  rsync 3.4.1 and a stand-in ssh that logs its arguments).
+- **Daemon syntax** (section 2): `rsync://` counts in any letter case, as
+  rsync reads it.
+- **The reply grammar** (section 4): the number after `failed`, `xdev` and
+  `root` has at most nine digits. A longer one reached `os.strerror` and
+  raised `OverflowError`.
+- **`REASON`** (section 5): two of the worded reasons are longer than
+  quoted there: "an rsync daemon destination has no shell to run it in"
+  and "its path begins with ~name, which the helper does not resolve".
+- **The replay's warnings** (sections 2 and 6, "today's warning"): both
+  are reworded. An outcome does not say which of a step's two paths runs
+  through the symlink, and a remote path is relative, so they name the
+  step's relative paths and the destination: "replay: OLD -> NEW runs
+  through a symlink in the destination WHERE, skipping" and "replay:
+  destination exists, skipping: NEW in WHERE".
+- **Standard input** (section 3): only the preamble and the helper are
+  preceded by their length. The request is read to the end of the input
+  and checked by its counts and closing marker, as section 2 says.
+- **Testing 1**, "a tree deeper than the open-file limit": the test builds
+  50 levels and asserts that three descriptors at most are held, which is
+  the property that makes any depth work.
+- **Testing 5**, the planted `json.py`: the test plants `ctypes.py`, a
+  module the helper does import, and runs at the wire level, not end to
+  end.
+- **Not served yet:** a bracketed IPv6 destination (`[::1]:/x`) is refused
+  with message (a) and the daemon reason, because the endpoint is split at
+  its first colon for the helper. rsync itself reaches such a host, and
+  `--no-remote-helper` works. Recorded in `PROGRESS.md` under Open
+  questions.
