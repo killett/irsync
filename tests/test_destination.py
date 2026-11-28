@@ -405,16 +405,26 @@ class TestRemoteDestination:
             ("rsync://nas/module/x", "an rsync daemon destination has no shell"),
             ("RSYNC://nas/module/x", "an rsync daemon destination has no shell"),
             ("nas:~other/x", "its path begins with ~name"),
+            ("[::1]:/x", "a host in brackets is not served by the helper yet"),
+            ("[2001:db8::1]:/x", "a host in brackets is not served by the helper yet"),
+            (
+                "u@[2001:db8::1]:/x",
+                "a host in brackets is not served by the helper yet",
+            ),
         ],
     )
     def test_an_endpoint_the_helper_cannot_serve_starts_no_ssh(
         self, remote_host, ssh_calls, spec, reason
     ):
-        # Behavior: a daemon destination has no shell, and "~name" is not a
-        # path the helper resolves: both fail like a helper that cannot
-        # run, without a connection.
+        # Behavior: a daemon destination has no shell, "~name" is not a
+        # path the helper resolves, and a host in brackets (an IPv6
+        # address) is split at its first colon: all fail like a helper
+        # that cannot run, without a connection.
         # Bug caught: opening "~other/x" as a folder named "~other" would
-        # rename in a tree rsync never syncs.
+        # rename in a tree rsync never syncs; "[2001:db8::1]:/x" started
+        # ssh for a host named "[2001" and got refusal (b), which does not
+        # name --no-remote-helper, and "[::1]:/x" was given the daemon
+        # reason.
         far = RemoteDestination(spec)
 
         for use in (far.ready, lambda: far.look(["a"])):

@@ -213,6 +213,10 @@ def _why_no_helper(spec: str, path: str) -> str | None:
         spec: The endpoint as the user gave it.
         path: Its path part, after the first colon.
     """
+    if spec.partition(":")[0].rpartition("@")[2].startswith("["):
+        # An IPv6 address, which rsync takes out of its brackets; split at
+        # the first colon it gives no host the helper could reach.
+        return "a host in brackets is not served by the helper yet"
     if spec[:8].lower() == "rsync://" or path.startswith(":"):
         return "an rsync daemon destination has no shell to run it in"
     if path.startswith("~") and path != "~" and not path.startswith("~/"):
