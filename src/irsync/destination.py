@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import os
-import stat
 from collections.abc import Iterable
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
-from typing import Protocol
+from pathlib import Path
+from typing import Protocol, cast
 
+from irsync import dest_helper
 from irsync.replay import ReplayResult, apply_moves
 from irsync.snapshot import RowType
 
@@ -92,19 +92,20 @@ class Destination(Protocol):
         ...
 
 
-def _type_of(mode: int) -> RowType:
-    """Classify an ``lstat`` mode as a snapshot row type tag."""
-    if stat.S_ISLNK(mode):
-        return "l"
-    if stat.S_ISDIR(mode):
-        return "d"
-    if stat.S_ISREG(mode):
-        return "f"
-    return "o"
+def _seen(answer: tuple[str, int, int] | None) -> Seen | None:
+    """Turn one of the helper's answers into what :meth:`Destination.look` returns."""
+    if answer is None:
+        return None
+    kind, size, mtime_ns = answer
+    return Seen(type=cast(RowType, kind), size=size, mtime_ns=mtime_ns)
 
 
 class LocalDestination:
-    """A destination on a local filesystem, rooted at ``root``."""
+    """A destination on a local filesystem, rooted at ``root``.
+
+    The looking and the renaming are :mod:`irsync.dest_helper`'s, called in
+    this process: the same code a remote destination runs on its own side.
+    """
 
     def __init__(self, root: Path) -> None:
         """Remember the destination root; nothing is read until asked."""
@@ -116,9 +117,9 @@ class LocalDestination:
         A path is absent when nothing is there, when one of its parents is
         missing or is not a directory, or when one of its parents below the
         root is a symlink: a symlinked directory is never followed, the rule
-        :func:`~irsync.replay.apply_moves` has, since it can lead out of the
-        backup. Each directory on the way is examined once, so a folder the
-        destination lacks costs one ``lstat`` however many paths lie below
+        the replay has, since it can lead out of the backup. A symlink on
+        the way to the root (a symlinked mount point) is fine. A folder the
+        destination lacks is examined once, however many paths lie below
         it. No path means no filesystem access at all.
 
         Args:
@@ -128,58 +129,29 @@ class LocalDestination:
             One entry per distinct path: what is there, or None.
 
         Raises:
-            DestinationUnreadable: If an ``lstat`` fails for a reason other
-                than the path's absence, such as a permission or I/O error.
+            DestinationUnreadable: If a path cannot be examined for a reason
+                other than its absence, such as a permission or I/O error.
         """
         wanted = sorted(set(paths))
         if not wanted:
             return {}
-        # Resolved once, so a symlink on the way to the root (a symlinked
-        # mount point) is fine while one below it is not followed.
-        root = self._root.resolve()
-        # Only what the answer needs is kept per path, not the whole
-        # os.stat_result: a first --no-exclude run can ask about a million
-        # rows under a cache folder.
-        examined: dict[str, Seen | None] = {}
-        real_dir: dict[str, bool] = {"": True}
-
-        def lstat(rel: str) -> Seen | None:
-            if rel not in examined:
-                path = root / PurePosixPath(rel)
-                try:
-                    st = os.lstat(path)
-                except (FileNotFoundError, NotADirectoryError):
-                    examined[rel] = None
-                except OSError as e:
-                    raise DestinationUnreadable(str(path), e.strerror or str(e)) from e
-                else:
-                    examined[rel] = Seen(
-                        type=_type_of(st.st_mode),
-                        size=st.st_size,
-                        mtime_ns=st.st_mtime_ns,
-                    )
-            return examined[rel]
-
-        def is_real_dir(rel_dir: str) -> bool:
-            # Walk up to the nearest directory already judged, then judge
-            # each one on the way back down. Iterative, for trees deeper
-            # than the recursion limit (10th-F5).
-            pending: list[str] = []
-            d = rel_dir
-            while d not in real_dir:
-                pending.append(d)
-                d = d.rpartition("/")[0]
-            ok = real_dir[d]
-            for p in reversed(pending):
-                if ok:
-                    there = lstat(p)
-                    ok = there is not None and there.type == "d"
-                real_dir[p] = ok
-            return ok
-
+        try:
+            answers = list(
+                dest_helper.look(
+                    os.fsencode(self._root), [os.fsencode(p) for p in wanted]
+                )
+            )
+        except dest_helper.Failed as e:
+            raise DestinationUnreadable(
+                str(self._root.resolve() / wanted[e.index]),
+                os.strerror(e.error.errno or 0),
+            ) from e
+        except dest_helper.RootUnusable as e:
+            raise DestinationUnreadable(
+                str(self._root), os.strerror(e.error.errno or 0)
+            ) from e
         return {
-            rel: lstat(rel) if is_real_dir(rel.rpartition("/")[0]) else None
-            for rel in wanted
+            path: _seen(answer) for path, answer in zip(wanted, answers, strict=True)
         }
 
     def replay(
@@ -200,6 +172,7 @@ class LocalDestination:
         Raises:
             CrossDeviceMoveError: If a planned move would cross filesystems
                 on the destination; raised before any rename.
+            OSError: If a rename fails for another reason.
         """
         return apply_moves(
             dir_moves=dir_moves, file_moves=file_moves, dest_root=self._root

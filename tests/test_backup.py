@@ -3229,3 +3229,40 @@ class TestReplayStaysInsideTheDestination:
         assert not (dest / "link").is_symlink()
         assert (dest / "link" / "a.txt").read_text() == "source a"
         assert not (dest / "a.txt").exists()
+
+    def test_a_file_replaced_by_a_folder_with_a_file_moved_into_it(
+        self, tmp_path, basic_options
+    ):
+        # Behavior: when a file is replaced by a folder of the same name and
+        # another file is moved into that folder, the next backup succeeds:
+        # the move is skipped, since the backup still has the file where
+        # the folder must go, and rsync does the rest.
+        # Bug caught: the replay raised NotADirectoryError before rsync ran,
+        # so this run and every later one exited 2 and the backup went
+        # stale until someone intervened (reproduced 2026-11-28).
+        # Expected values: the fixture tree written here.
+        src, dest = tmp_path / "src", tmp_path / "dest"
+        src.mkdir()
+        dest.mkdir()
+        (src / "f").write_text("moved later")
+        (src / "blocker").write_text("a file, for now")
+        (src / "keep").write_text("keep")
+
+        def backup() -> int:
+            return run_backup(
+                source_arg=str(src),
+                destination_arg=str(dest),
+                options=basic_options,
+                args=_args(),
+            )
+
+        assert backup() == 0
+        (src / "blocker").unlink()
+        (src / "blocker").mkdir()
+        os.rename(src / "f", src / "blocker" / "f")
+
+        assert backup() == 0
+
+        assert (dest / "blocker" / "f").read_text() == "moved later"
+        assert not (dest / "f").exists()
+        assert backup() == 0

@@ -613,16 +613,14 @@ class TestSeventhPassIntegrationCoverage:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         # The unit test at test_backup.py monkeypatches apply_moves directly,
-        # which bypasses the actual _preflight_check_xdev code. Here we
-        # patch one level deeper — _dev_of returns a different st_dev for
-        # one of the planned paths — so the real pre-flight runs and
-        # raises CrossDeviceMoveError. Confirms the orchestrator catches
+        # which bypasses the actual cross-filesystem check. Here we patch
+        # one level deeper — the helper's _device reports another
+        # filesystem for one of the planned paths — so the real check runs
+        # and raises CrossDeviceMoveError. Confirms the orchestrator catches
         # it, returns non-zero, doesn't run rsync, and leaves the source
         # snapshot at its old baseline so a corrected re-run still has a
         # clean diff.
-        from pathlib import Path as _Path
-
-        from irsync import replay as replay_mod
+        from irsync import dest_helper
 
         src = tmp_path / "src"
         dest = tmp_path / "dest"
@@ -644,17 +642,14 @@ class TestSeventhPassIntegrationCoverage:
         # Rename so the next run plans a file move and apply_moves runs.
         (src / "to_rename.bin").rename(src / "renamed.bin")
 
-        real_dev_of = replay_mod._dev_of
-        dest_root_dev = dest.stat().st_dev
+        # Simulate that the file to rename sits on another mount in dest.
+        moved_inode = (dest / "to_rename.bin").stat().st_ino
+        real_device = dest_helper._device
 
-        def fake_dev_of(p: _Path) -> int:
-            real = real_dev_of(p)
-            # Simulate that the renamed file's dest path is on another mount.
-            if "renamed.bin" in str(p):
-                return real + 9999  # different from dest_root_dev
-            return dest_root_dev if real == dest_root_dev else real
+        def fake_device(st: os.stat_result) -> int:
+            return real_device(st) + (9999 if st.st_ino == moved_inode else 0)
 
-        monkeypatch.setattr(replay_mod, "_dev_of", fake_dev_of)
+        monkeypatch.setattr(dest_helper, "_device", fake_device)
 
         rsync_calls: list[list[str]] = []
 

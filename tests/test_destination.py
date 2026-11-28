@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from irsync import dest_helper
 from irsync.destination import DestinationUnreadable, LocalDestination, Seen
 from irsync.replay import ReplayResult
 
@@ -116,19 +117,42 @@ class TestLook:
     def test_a_folder_that_cannot_be_read_raises(self, tmp_path):
         # Behavior: a permission error is a failure, named by its path.
         # Bug caught: treating it as absent would list the backup's files
-        # as created on the strength of an error.
-        # Expected values: the path asked about, under the locked folder.
+        # as created on the strength of an error; naming another of the
+        # paths asked about would send the user to the wrong folder.
+        # Expected values: the path asked about, under the locked folder,
+        # which is the second of the two in sorted order.
         locked = tmp_path / "locked"
         _file(locked / "f.bin")
+        _file(tmp_path / "a.txt")
         locked.chmod(0)
         try:
             with pytest.raises(DestinationUnreadable) as excinfo:
-                LocalDestination(tmp_path).look(["locked/f.bin"])
+                LocalDestination(tmp_path).look(["locked/f.bin", "a.txt"])
         finally:
             locked.chmod(0o755)
 
         assert excinfo.value.path == str(tmp_path.resolve() / "locked" / "f.bin")
         assert "ermission denied" in excinfo.value.reason
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+    def test_a_root_that_cannot_be_opened_raises_naming_the_root(self, tmp_path):
+        # Behavior: a root that exists but cannot be reached is unreadable,
+        # named as the destination itself.
+        # Bug caught: taking it for a root that does not exist would list
+        # the whole backup as absent.
+        root = tmp_path / "locked" / "root"
+        root.mkdir(parents=True)
+        (tmp_path / "locked").chmod(0)
+        try:
+            with pytest.raises(DestinationUnreadable) as excinfo:
+                LocalDestination(root).look(["a"])
+        finally:
+            (tmp_path / "locked").chmod(0o755)
+
+        assert (excinfo.value.path, excinfo.value.reason) == (
+            str(root),
+            "Permission denied",
+        )
 
     def test_no_paths_means_no_filesystem_access(self, tmp_path, monkeypatch):
         # Behavior: asking about nothing touches nothing.
@@ -137,37 +161,58 @@ class TestLook:
         def no_access(*_args, **_kwargs):
             raise AssertionError("the destination was accessed")
 
-        monkeypatch.setattr("irsync.destination.os.lstat", no_access)
+        monkeypatch.setattr(dest_helper.os, "open", no_access)
         monkeypatch.setattr(Path, "resolve", no_access)
 
         assert LocalDestination(tmp_path).look([]) == {}
+
+    @staticmethod
+    def _opened_below_the_root(monkeypatch):
+        """Record every name the helper opens relative to a directory."""
+        tried: list[bytes] = []
+        real_open = os.open
+
+        def recording_open(path, flags, mode=0o777, *, dir_fd=None):
+            if dir_fd is not None:
+                tried.append(path)
+            return real_open(path, flags, mode, dir_fd=dir_fd)
+
+        monkeypatch.setattr(dest_helper.os, "open", recording_open)
+        return tried
 
     def test_a_missing_folder_costs_one_lookup_whatever_lies_below(
         self, tmp_path, monkeypatch
     ):
         # Behavior: once a folder is known to be missing, nothing below it
-        # is examined.
-        # Bug caught: one lstat per row would make a first --no-exclude run
-        # over a large cache tree stat every file of a folder the backup
+        # is examined, however often a path is asked about.
+        # Bug caught: one lookup per row would make a first --no-exclude run
+        # over a large cache tree examine every file of a folder the backup
         # does not have.
-        # Expected values: only "gone" itself needs examining. Resolving
-        # the root also calls lstat, on the root and its parents, so only
-        # paths below the root are recorded.
-        examined: list[str] = []
-        real_lstat = os.lstat
-        root = tmp_path.resolve()
+        # Expected values: only "gone" itself is tried.
+        tried = self._opened_below_the_root(monkeypatch)
 
-        def recording_lstat(path):
-            if root in Path(path).parents:
-                examined.append(Path(path).relative_to(root).as_posix())
-            return real_lstat(path)
-
-        monkeypatch.setattr("irsync.destination.os.lstat", recording_lstat)
-
-        seen = LocalDestination(tmp_path).look(["gone/a", "gone/b", "gone/sub/deep/c"])
+        seen = LocalDestination(tmp_path).look(
+            ["gone/sub/deep/c", "gone/b", "gone/a", "gone/b"]
+        )
 
         assert seen == {"gone/a": None, "gone/b": None, "gone/sub/deep/c": None}
-        assert examined == ["gone"]
+        assert tried == [b"gone"]
+
+    def test_paths_are_asked_folder_by_folder(self, tmp_path, monkeypatch):
+        # Behavior: the helper gets the paths sorted, so each folder is
+        # walked to once even when the caller's rows interleave folders.
+        # Bug caught: passing the rows on in the caller's order costs a walk
+        # from the root every time the folder changes.
+        # Expected values: "d" and "e" opened once each.
+        for rel in ("d/a", "d/b", "e/x"):
+            _file(tmp_path / rel)
+        tried = self._opened_below_the_root(monkeypatch)
+
+        seen = LocalDestination(tmp_path).look(["d/b", "e/x", "d/a"])
+
+        assert sorted(seen) == ["d/a", "d/b", "e/x"]
+        assert all(there is not None for there in seen.values())
+        assert tried == [b"d", b"e"]
 
 
 class TestReplay:
