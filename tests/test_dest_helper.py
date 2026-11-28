@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from irsync import dest_helper
-from irsync.dest_helper import BadRequest, Failed, look
+from irsync.dest_helper import BadRequest, CrossDevice, Failed, look, run_steps
 
 _T = 1_700_000_000_123_456_789
 
@@ -27,6 +27,17 @@ def _file(path: Path, content: bytes = b"data", mtime_ns: int = _T) -> Path:
 def _look(root: Path, *paths: str) -> list:
     """Ask the helper about ``paths`` under ``root``; return its answers."""
     return list(look(os.fsencode(root), [os.fsencode(p) for p in paths]))
+
+
+def _steps(root: Path, *steps: tuple[str, str], checks: tuple[str, ...] = ()) -> list:
+    """Have the helper carry out ``steps`` under ``root``; return the outcomes."""
+    return list(
+        run_steps(
+            os.fsencode(root),
+            [os.fsencode(p) for p in checks],
+            [(os.fsencode(old), os.fsencode(new)) for old, new in steps],
+        )
+    )
 
 
 def _no_access(*_args, **_kwargs):
@@ -354,3 +365,478 @@ class TestLook:
         answers = list(look(root, names))
 
         assert [a and a[:2] for a in answers] == [("f", 5)] * 3
+
+
+def _backup_with_a_link_out(tmp_path: Path) -> tuple[Path, Path]:
+    """Return (root, outside), with root/link a symlink to ../outside."""
+    root, outside = tmp_path / "backup", tmp_path / "outside"
+    root.mkdir()
+    outside.mkdir()
+    os.symlink("../outside", root / "link")
+    return root, outside
+
+
+@pytest.fixture(params=["kernel", "fallback"])
+def no_overwrite(request, monkeypatch):
+    """Run a test on both ways of not overwriting: renameat2, and look-then-rename."""
+    if request.param == "kernel":
+        if dest_helper._noreplace_rename() is None:
+            pytest.skip("no renameat2 on this platform")
+    else:
+        monkeypatch.setattr(dest_helper, "_noreplace_rename", lambda: None)
+    return request.param
+
+
+class TestSteps:
+    def test_a_file_is_renamed_and_missing_parents_are_created(
+        self, tmp_path, no_overwrite
+    ):
+        # Behavior: the entry itself moves (same inode), into parents that
+        # are created on the way.
+        # Bug caught: a copy would get a new inode; a rename without the
+        # parents would fail with ENOENT.
+        ino = _file(tmp_path / "a.txt", b"12345").stat().st_ino
+
+        assert _steps(tmp_path, ("a.txt", "deep/nested/b.txt")) == ["moved"]
+
+        moved = tmp_path / "deep" / "nested" / "b.txt"
+        assert (moved.stat().st_ino, moved.read_bytes()) == (ino, b"12345")
+        assert not (tmp_path / "a.txt").exists()
+
+    def test_steps_run_in_order_each_on_what_the_last_one_left(self, tmp_path):
+        # Behavior: a directory is renamed with its contents, and a later
+        # step finds a file at its new place.
+        # Bug caught: carrying the steps out in any other order, or against
+        # the tree as it was at the start, would miss new/f.txt.
+        _file(tmp_path / "old" / "f.txt", b"hi")
+
+        outcomes = _steps(tmp_path, ("old", "new"), ("new/f.txt", "new/g.txt"))
+
+        assert outcomes == ["moved", "moved"]
+        assert (tmp_path / "new" / "g.txt").read_bytes() == b"hi"
+        assert not (tmp_path / "old").exists()
+
+    @pytest.mark.parametrize(
+        "old", ["gone.txt", "gone/f.txt", "plain.txt/f.txt"], ids=str
+    )
+    def test_a_source_that_is_not_there_is_missing_and_creates_nothing(
+        self, tmp_path, no_overwrite, old
+    ):
+        # Behavior: when the old path, or a folder on the way to it, is not
+        # there, the step is skipped and no folder is created for it.
+        # Bug caught: creating the new path's parents first would leave
+        # empty folders on the backup for every move it never received.
+        _file(tmp_path / "plain.txt")
+
+        assert _steps(tmp_path, (old, "deep/nested/new.txt")) == ["missing"]
+        assert not (tmp_path / "deep").exists()
+
+    @pytest.mark.parametrize("target", ["file", "directory", "dangling symlink"])
+    def test_nothing_is_overwritten(self, tmp_path, no_overwrite, target):
+        # Behavior: a step onto a name that is taken is skipped, whatever
+        # holds the name; both entries stay as they were.
+        # Bug caught: a plain rename replaces a file, an empty directory and
+        # a dangling symlink without a word.
+        _file(tmp_path / "src.txt", b"src")
+        dst = tmp_path / "dst"
+        if target == "file":
+            dst.write_bytes(b"kept")
+        elif target == "directory":
+            dst.mkdir()
+        else:
+            os.symlink("nowhere", dst)
+        before = os.lstat(dst).st_ino
+
+        assert _steps(tmp_path, ("src.txt", "dst")) == ["exists"]
+
+        assert os.lstat(dst).st_ino == before
+        assert (tmp_path / "src.txt").read_bytes() == b"src"
+
+    def test_the_kernel_refuses_a_name_taken_after_any_look(
+        self, tmp_path, monkeypatch
+    ):
+        # Behavior: with renameat2 a file created at the new name at the
+        # last moment is still not replaced.
+        # Bug caught: looking first and renaming afterwards replaces what
+        # another process created in between, and so does a renameat2
+        # called without RENAME_NOREPLACE.
+        # Expected values: the late file's own content survives.
+        real_renameat2 = dest_helper._noreplace_rename()
+        if real_renameat2 is None:
+            pytest.skip("no renameat2 on this platform")
+        _file(tmp_path / "src.txt", b"src")
+
+        def late_arrival(old_fd, old_name, new_fd, new_name, flags):
+            # Nothing the helper does comes between this and the kernel's
+            # own rename, so no look of its own can have seen the file.
+            (tmp_path / "dst.txt").write_bytes(b"late")
+            return real_renameat2(old_fd, old_name, new_fd, new_name, flags)
+
+        monkeypatch.setattr(dest_helper, "_noreplace_rename", lambda: late_arrival)
+
+        assert _steps(tmp_path, ("src.txt", "dst.txt")) == ["exists"]
+        assert (tmp_path / "dst.txt").read_bytes() == b"late"
+        assert (tmp_path / "src.txt").read_bytes() == b"src"
+
+    def test_a_source_that_vanishes_at_the_last_moment_is_missing(
+        self, tmp_path, monkeypatch, no_overwrite
+    ):
+        # Behavior: an entry removed by another process after it was looked
+        # at ends its step as "missing", like one that was never there.
+        # Bug caught: the rename's ENOENT escaped as an error and refused
+        # the run over a file that no longer needs moving.
+        _file(tmp_path / "src.txt")
+        real_rename = dest_helper._rename
+
+        def vanish_then_rename(old_fd, old_name, new_fd, new_name):
+            (tmp_path / "src.txt").unlink()
+            return real_rename(old_fd, old_name, new_fd, new_name)
+
+        monkeypatch.setattr(dest_helper, "_rename", vanish_then_rename)
+
+        assert _steps(tmp_path, ("src.txt", "dst.txt")) == ["missing"]
+        assert list(tmp_path.iterdir()) == []
+
+    def test_a_file_where_a_parent_should_be_is_in_the_way(
+        self, tmp_path, no_overwrite
+    ):
+        # Behavior: when a non-directory sits where a parent of the new
+        # path should be, the step is skipped.
+        # Bug caught: this raised NotADirectoryError and refused every run
+        # after a file was replaced by a folder of the same name with
+        # another file moved into it (reproduced 2026-11-28).
+        _file(tmp_path / "f", b"moved")
+        _file(tmp_path / "blocker", b"a file")
+
+        outcomes = _steps(tmp_path, ("f", "blocker/f"), checks=("f", "blocker/f"))
+
+        assert outcomes == ["exists"]
+        assert (tmp_path / "blocker").read_bytes() == b"a file"
+        assert (tmp_path / "f").read_bytes() == b"moved"
+
+    @pytest.mark.parametrize(
+        "step",
+        [("link/victim.txt", "new.txt"), ("a", "link/a"), ("a", "link/sub/a")],
+        ids=["old", "new", "new, deeper"],
+    )
+    def test_a_symlinked_folder_on_either_path_is_never_followed(
+        self, tmp_path, no_overwrite, step
+    ):
+        # Behavior: a step whose old or new path runs through a symlinked
+        # folder is skipped; nothing outside the backup is moved or made.
+        # Bug caught: os.rename follows the link, moving outside/victim.txt
+        # into the backup or writing the backup's file outside it (both
+        # reproduced 2026-10-19).
+        root, outside = _backup_with_a_link_out(tmp_path)
+        _file(outside / "victim.txt", b"outside")
+        _file(root / "a", b"a")
+
+        assert _steps(root, step) == ["symlink"]
+
+        assert sorted(p.name for p in outside.iterdir()) == ["victim.txt"]
+        assert (root / "a").read_bytes() == b"a"
+        assert not (root / "new.txt").exists()
+
+    def test_a_link_put_in_place_after_the_walk_is_not_followed(
+        self, tmp_path, monkeypatch
+    ):
+        # Behavior: the rename is made relative to the directory already
+        # open, so replacing that directory's name by a symlink afterwards
+        # changes nothing.
+        # Bug caught: checking the path for symlinks and then renaming by
+        # path follows a link put in place between the two, out of the
+        # backup.
+        # Expected values: the file lands in the real directory, wherever
+        # its name has gone, and nothing lands outside.
+        root, outside = _backup_with_a_link_out(tmp_path)
+        _file(root / "a", b"a")
+        (root / "slot").mkdir()
+        real_rename = dest_helper._rename
+
+        def swap_then_rename(old_fd, old_name, new_fd, new_name):
+            (root / "slot").rename(root / "slot.real")
+            os.symlink("../outside", root / "slot")
+            return real_rename(old_fd, old_name, new_fd, new_name)
+
+        monkeypatch.setattr(dest_helper, "_rename", swap_then_rename)
+
+        assert _steps(root, ("a", "slot/a")) == ["moved"]
+        assert list(outside.iterdir()) == []
+        assert (root / "slot.real" / "a").read_bytes() == b"a"
+
+    def test_a_link_that_appears_where_a_parent_is_being_made_is_not_followed(
+        self, tmp_path, monkeypatch
+    ):
+        # Behavior: if a symlink turns up at the name of a parent the step
+        # is about to create, the step is skipped.
+        # Bug caught: entering the new parent without O_NOFOLLOW would
+        # follow a link another process created first, and the file would
+        # be renamed out of the backup.
+        root, outside = _backup_with_a_link_out(tmp_path)
+        _file(root / "a", b"a")
+
+        def someone_was_first(name, mode=0o777, *, dir_fd=None):
+            os.symlink("../outside", root / os.fsdecode(name))
+            raise FileExistsError(errno.EEXIST, "File exists")
+
+        monkeypatch.setattr(dest_helper.os, "mkdir", someone_was_first)
+
+        assert _steps(root, ("a", "newdir/a")) == ["symlink"]
+        assert list(outside.iterdir()) == []
+        assert (root / "a").read_bytes() == b"a"
+
+    @pytest.mark.parametrize(
+        ("step", "outcome"),
+        [
+            (("gone", "link/x"), "symlink"),
+            (("link/gone", "taken"), "symlink"),
+            (("gone", "taken"), "missing"),
+            (("gone", "blocker/x"), "missing"),
+        ],
+        ids=str,
+    )
+    def test_the_first_outcome_that_applies_wins(self, tmp_path, step, outcome):
+        # Behavior: symlink before missing before exists, the order the
+        # replay has always had.
+        # Bug caught: reporting a step through a symlink as merely missing
+        # would drop the warning that says why rsync re-sends the file.
+        root, _outside = _backup_with_a_link_out(tmp_path)
+        _file(root / "taken")
+        _file(root / "blocker")
+
+        assert _steps(root, step) == [outcome]
+
+    def test_a_root_that_does_not_exist_holds_nothing_to_rename(self, tmp_path):
+        # Bug caught: raising for a destination rsync is about to create.
+        assert _steps(tmp_path / "not-yet", ("a", "b"), ("c", "d")) == [
+            "missing",
+            "missing",
+        ]
+
+    def test_no_steps_means_no_access(self, tmp_path, monkeypatch):
+        # Behavior: with nothing to rename, nothing is touched, whatever
+        # the checks list.
+        # Bug caught: opening the root first would wake the backup drive
+        # for a replay that has nothing to do.
+        monkeypatch.setattr(dest_helper.os, "open", _no_access)
+
+        assert _steps(tmp_path, checks=("a", "b")) == []
+
+    @pytest.mark.parametrize("where", ["old", "new", "check"])
+    def test_a_bad_path_rejects_the_request_before_anything_is_touched(
+        self, tmp_path, where
+    ):
+        # Behavior: one path with a ".." component, as an old path, a new
+        # path or a path to check, rejects the whole request; the good step
+        # before it is not carried out.
+        # Bug caught: "../x" as a new path would rename a backup file out
+        # of the backup; validating step by step would rename "a" first.
+        _file(tmp_path / "backup" / "a")
+        _file(tmp_path / "backup" / "b")
+        bad = "../escaped"
+        steps = [("a", "a2"), ("b", "b2")]
+        checks: tuple[str, ...] = ()
+        if where == "old":
+            steps[1] = (bad, "b2")
+        elif where == "new":
+            steps[1] = ("b", bad)
+        else:
+            checks = (bad,)
+
+        with pytest.raises(BadRequest):
+            _steps(tmp_path / "backup", *steps, checks=checks)
+
+        assert sorted(p.name for p in (tmp_path / "backup").iterdir()) == ["a", "b"]
+        assert not (tmp_path / "escaped").exists()
+
+    @_NOT_ROOT
+    def test_a_step_that_fails_stops_there_and_keeps_what_was_done(self, tmp_path):
+        # Behavior: an unexpected error is reported at its step; the steps
+        # before it stay, the steps after it are not tried.
+        # Bug caught: a wrong position names the wrong file in the refusal;
+        # carrying on past an error would leave a state no rerun expects.
+        # Expected values: step 1 fails with EACCES (its folder is
+        # read-only), step 0 was done, step 2 was not.
+        for name in ("a", "ro/b", "c"):
+            _file(tmp_path / name)
+        (tmp_path / "ro").chmod(0o555)
+        outcomes = []
+        try:
+            with pytest.raises(Failed) as excinfo:
+                for outcome in run_steps(
+                    os.fsencode(tmp_path),
+                    [],
+                    [(b"a", b"a2"), (b"ro/b", b"ro/b2"), (b"c", b"c2")],
+                ):
+                    outcomes.append(outcome)
+        finally:
+            (tmp_path / "ro").chmod(0o755)
+
+        assert outcomes == ["moved"]
+        assert (excinfo.value.index, excinfo.value.error.errno) == (1, errno.EACCES)
+        assert (tmp_path / "a2").exists() and (tmp_path / "c").exists()
+
+    @_NOT_ROOT
+    def test_a_path_that_cannot_be_examined_is_left_to_its_step(self, tmp_path):
+        # Behavior: the check before the first rename passes over a path it
+        # cannot examine; the step for that path then fails with the real
+        # error, at its own position.
+        # Bug caught: reporting a permission problem as a filesystem
+        # boundary, or letting it escape the check with no position at all.
+        # Expected values: step 1 fails with EACCES; step 0 was carried out.
+        _file(tmp_path / "a")
+        _file(tmp_path / "locked" / "b")
+        (tmp_path / "locked").chmod(0)
+        outcomes = []
+        try:
+            with pytest.raises(Failed) as excinfo:
+                for outcome in run_steps(
+                    os.fsencode(tmp_path),
+                    [b"a", b"a2", b"locked/b", b"b2"],
+                    [(b"a", b"a2"), (b"locked/b", b"b2")],
+                ):
+                    outcomes.append(outcome)
+        finally:
+            (tmp_path / "locked").chmod(0o755)
+
+        assert outcomes == ["moved"]
+        assert (excinfo.value.index, excinfo.value.error.errno) == (1, errno.EACCES)
+
+    @_NOT_ROOT
+    def test_a_root_that_cannot_be_opened_renames_nothing(self, tmp_path):
+        # Bug caught: treating a root that cannot be reached as one that
+        # does not exist would report every step as "missing" and let rsync
+        # go on to a backup irsync could not even open.
+        (tmp_path / "locked" / "root").mkdir(parents=True)
+        (tmp_path / "locked").chmod(0)
+        try:
+            with pytest.raises(dest_helper.RootUnusable) as excinfo:
+                _steps(tmp_path / "locked" / "root", ("a", "b"))
+        finally:
+            (tmp_path / "locked").chmod(0o755)
+
+        assert excinfo.value.error.errno == errno.EACCES
+
+    def test_names_are_bytes(self, tmp_path, no_overwrite):
+        # Bug caught: a name with a newline or bytes that are not UTF-8
+        # must be renamed like any other, whatever the locale.
+        root = os.fsencode(tmp_path)
+        old, new = b"new\nline", b"caf\xe9"
+        try:
+            # Both names are made here, so that a filesystem refusing one
+            # of them skips the test; the step runs outside the try, where
+            # an error of its own fails the test.
+            for name in (new, old):
+                with open(os.path.join(root, name), "wb") as f:
+                    f.write(b"12345")
+            os.unlink(os.path.join(root, new))
+        except OSError as e:
+            pytest.skip(f"this filesystem refuses the name: {e}")
+
+        outcomes = list(run_steps(root, [old, new], [(old, new)]))
+
+        assert outcomes == ["moved"]
+        assert os.listdir(root) == [new]
+
+    @pytest.mark.parametrize(
+        "steps",
+        [
+            [("a", "deep/nested/a")],
+            [("gone", "x")],
+            [("a", "taken")],
+            [("a", "link/a")],
+            [("link/a", "x")],
+            [("a", "blocker/a")],
+        ],
+        ids=str,
+    )
+    def test_every_descriptor_is_closed_again(self, tmp_path, monkeypatch, steps):
+        # Bug caught: a step that ends early, at any of its outcomes,
+        # returned without closing the two directories it had opened.
+        root, _outside = _backup_with_a_link_out(tmp_path)
+        for name in ("a", "taken", "blocker"):
+            _file(root / name)
+        descriptors = _Descriptors(monkeypatch)
+
+        _steps(root, *steps, checks=tuple(p for step in steps for p in step))
+
+        assert descriptors.live == set()
+
+
+class TestCrossFilesystemCheck:
+    """The check before the first rename. ``_device`` stands in a second filesystem."""
+
+    @staticmethod
+    def _elsewhere(monkeypatch, *paths):
+        """Make the helper see each of ``paths`` as being on another filesystem."""
+        inodes = {os.lstat(p).st_ino for p in paths}
+        real = dest_helper._device
+
+        def device(st):
+            return real(st) + 1 if st.st_ino in inodes else real(st)
+
+        monkeypatch.setattr(dest_helper, "_device", device)
+
+    @pytest.mark.parametrize(
+        ("elsewhere", "check"),
+        [("cross.txt", "cross.txt"), ("mnt", "mnt/new/cross.txt")],
+        ids=["the entry itself", "the deepest folder that exists"],
+    )
+    def test_a_path_on_another_filesystem_refuses_before_any_rename(
+        self, tmp_path, monkeypatch, elsewhere, check
+    ):
+        # Behavior: if any path to check is on another filesystem, as far
+        # as it exists, nothing is renamed, and the path's position is
+        # reported.
+        # Bug caught: a rename across filesystems fails part-way through
+        # the list, and every later run fails at the same place (NEW-H2).
+        # Expected values: position 2 in the checks; "early.txt" untouched.
+        _file(tmp_path / "early.txt")
+        _file(tmp_path / "cross.txt")
+        (tmp_path / "mnt").mkdir()
+        self._elsewhere(monkeypatch, tmp_path / elsewhere)
+
+        with pytest.raises(CrossDevice) as excinfo:
+            _steps(
+                tmp_path,
+                ("early.txt", "early2.txt"),
+                ("cross.txt", "mnt/new/cross.txt"),
+                checks=("early.txt", "early2.txt", check),
+            )
+
+        assert excinfo.value.index == 2
+        assert (tmp_path / "early.txt").exists()
+        assert not (tmp_path / "early2.txt").exists()
+
+    def test_a_symlink_counts_as_where_it_lies(self, tmp_path, monkeypatch):
+        # Behavior: a symlink that is itself renamed is judged by its own
+        # place, not by its target's.
+        # Bug caught: following the link refused, as a cross-device move,
+        # every run after a symlink to another filesystem was renamed
+        # (reproduced 2026-11-28).
+        target = _file(tmp_path / "elsewhere" / "t")
+        root = tmp_path / "backup"
+        root.mkdir()
+        os.symlink(target, root / "ln")
+        self._elsewhere(monkeypatch, target)
+
+        assert _steps(root, ("ln", "ln2"), checks=("ln", "ln2")) == ["moved"]
+        assert os.readlink(root / "ln2") == str(target)
+
+    def test_nothing_behind_a_symlinked_folder_is_checked(self, tmp_path, monkeypatch):
+        # Behavior: a path that runs through a symlinked folder is left out
+        # of the check; its step is skipped as "symlink".
+        # Bug caught: resolving the path through a stale symlink to another
+        # filesystem refused the run, every time (reproduced 2026-10-19),
+        # though the replay never follows that link.
+        # Expected values: outside/sub really is "elsewhere", so only not
+        # entering the link explains a check that passes.
+        root, outside = _backup_with_a_link_out(tmp_path)
+        _file(root / "a", b"a")
+        (outside / "sub").mkdir()
+        self._elsewhere(monkeypatch, outside / "sub")
+
+        outcomes = _steps(root, ("a", "link/sub/a"), checks=("a", "link/sub/a"))
+
+        assert outcomes == ["symlink"]
+        assert (root / "a").read_bytes() == b"a"

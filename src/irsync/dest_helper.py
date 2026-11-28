@@ -25,7 +25,13 @@ from __future__ import annotations
 import errno
 import os
 import stat
-from collections.abc import Iterator, Sequence
+import sys
+from collections.abc import Callable, Iterator, Sequence
+
+try:
+    import ctypes
+except ImportError:  # a Python built without it: the fallback in _rename applies
+    ctypes = None  # type: ignore[assignment]
 
 _DIR_FLAGS: int = os.O_DIRECTORY | os.O_CLOEXEC | getattr(os, "O_PATH", os.O_RDONLY)
 """How a directory is opened: as a handle to walk through, never to list.
@@ -55,6 +61,19 @@ class RootUnusable(Exception):
         """Keep the operating system's error."""
         super().__init__(str(error))
         self.error = error
+
+
+class CrossDevice(Exception):
+    """A path of a planned move is not on the root's filesystem; nothing was renamed.
+
+    Attributes:
+        index: The position of the path among the paths to check.
+    """
+
+    def __init__(self, index: int) -> None:
+        """Keep the path's position."""
+        super().__init__(f"check {index}")
+        self.index = index
 
 
 class Failed(Exception):
@@ -252,4 +271,241 @@ def look(root: bytes, paths: Sequence[bytes]) -> Iterator[tuple[str, int, int] |
     finally:
         if held is not None:
             os.close(held[1])
+        os.close(root_fd)
+
+
+_RENAME_NOREPLACE = 1
+"""``renameat2``'s flag: fail with ``EEXIST`` if the new name exists."""
+
+_RenameAt2 = Callable[[int, bytes, int, bytes, int], int]
+"""``renameat2(olddirfd, oldpath, newdirfd, newpath, flags)``."""
+
+_renameat2: _RenameAt2 | None = None
+_renameat2_looked_up = False
+
+
+def _noreplace_rename() -> _RenameAt2 | None:
+    """Return libc's ``renameat2``, or None where there is none.
+
+    Linux only: it is the one platform whose kernel takes
+    ``RENAME_NOREPLACE`` through this call. Looked up once.
+    """
+    global _renameat2, _renameat2_looked_up
+    if not _renameat2_looked_up:
+        _renameat2_looked_up = True
+        if ctypes is not None and sys.platform.startswith("linux"):
+            try:
+                function = ctypes.CDLL(None, use_errno=True).renameat2
+            except (OSError, AttributeError):
+                return None
+            function.argtypes = [
+                ctypes.c_int,
+                ctypes.c_char_p,
+                ctypes.c_int,
+                ctypes.c_char_p,
+                ctypes.c_uint,
+            ]
+            function.restype = ctypes.c_int
+            _renameat2 = function
+    return _renameat2
+
+
+def _exists(dir_fd: int, name: bytes) -> bool:
+    """Tell whether ``dir_fd`` has an entry called ``name``, a dangling symlink included."""
+    try:
+        os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _rename(old_fd: int, old_name: bytes, new_fd: int, new_name: bytes) -> str:
+    """Rename an entry from one open directory to another, replacing nothing.
+
+    With ``renameat2`` the kernel itself refuses an existing new name.
+    Where that call is missing, or the filesystem does not support the
+    flag, the new name is looked for first and the rename follows: a file
+    created at exactly that name in between could then be replaced. It
+    cannot leave the directory, which is already open.
+
+    Returns:
+        ``"moved"``, ``"exists"`` when the new name is taken, or
+        ``"missing"`` when the old name is gone.
+
+    Raises:
+        OSError: If the rename fails for any other reason.
+    """
+    noreplace = _noreplace_rename()
+    if noreplace is not None:
+        if noreplace(old_fd, old_name, new_fd, new_name, _RENAME_NOREPLACE) == 0:
+            return "moved"
+        error = ctypes.get_errno()
+        if error == errno.EEXIST:
+            return "exists"
+        if error == errno.ENOENT:
+            return "missing"
+        if error not in (errno.EINVAL, errno.ENOSYS):
+            raise OSError(error, os.strerror(error))
+    if _exists(new_fd, new_name):
+        return "exists"
+    try:
+        os.rename(old_name, new_name, src_dir_fd=old_fd, dst_dir_fd=new_fd)
+    except FileNotFoundError:
+        return "missing"
+    return "moved"
+
+
+def _device(st: os.stat_result) -> int:
+    """Return the filesystem an entry is on.
+
+    A function of its own so that a test can stand in a second filesystem,
+    which no test can mount.
+    """
+    return st.st_dev
+
+
+def _crosses(root_fd: int, root_dev: int, path: bytes) -> bool:
+    """Tell whether ``path``, as far as it exists, leaves the root's filesystem.
+
+    Every entry on the way is examined by ``lstat``, so a symlink counts as
+    where it lies, not as where it points. Nothing behind a symlinked
+    directory is examined: a step through one is skipped anyway. An entry
+    that cannot be examined is left to its step, which then fails with the
+    precise error.
+    """
+    parts = path.split(b"/")
+    fd = os.dup(root_fd)
+    try:
+        for depth, name in enumerate(parts):
+            try:
+                st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            except OSError:
+                return False
+            if _device(st) != root_dev:
+                return True
+            if depth == len(parts) - 1:
+                return False
+            try:
+                below = os.open(name, _DIR_FLAGS | os.O_NOFOLLOW, dir_fd=fd)
+            except OSError:
+                return False
+            os.close(fd)
+            fd = below
+        return False
+    finally:
+        os.close(fd)
+
+
+def _split(path: bytes) -> tuple[list[bytes], bytes]:
+    """Split a path into its parent's components and its own name."""
+    parent, _, name = path.rpartition(b"/")
+    return (parent.split(b"/") if parent else []), name
+
+
+def _step(root_fd: int, old: bytes, new: bytes) -> str:
+    """Rename ``old`` to ``new`` below the root; return how it ended.
+
+    The outcomes, the first that applies:
+
+    - ``"symlink"``: a directory on the way to ``old`` or to ``new`` is a
+      symlink;
+    - ``"missing"``: ``old``, or a directory on the way to it, is not there;
+    - ``"exists"``: something is at ``new`` already, or a non-directory sits
+      where one of its parents should be;
+    - ``"moved"``: the missing parents of ``new`` were created and the entry
+      renamed.
+    """
+    old_parts, old_name = _split(old)
+    new_parts, new_name = _split(new)
+    old_fd, _, old_why = _descend(root_fd, old_parts)
+    try:
+        new_fd, reached, new_why = _descend(root_fd, new_parts)
+        try:
+            if "symlink" in (old_why, new_why):
+                return "symlink"
+            if old_why or not _exists(old_fd, old_name):
+                return "missing"
+            for name in new_parts[reached:]:
+                try:
+                    os.mkdir(name, dir_fd=new_fd)
+                except FileExistsError:
+                    pass  # a non-directory in the way, or made since the walk
+                try:
+                    below = os.open(name, _DIR_FLAGS | os.O_NOFOLLOW, dir_fd=new_fd)
+                except OSError as e:
+                    if e.errno not in _NOT_A_REAL_DIRECTORY | {errno.ENOENT}:
+                        raise
+                    blocked_by = _why_not_a_directory(new_fd, name)
+                    return "symlink" if blocked_by == "symlink" else "exists"
+                os.close(new_fd)
+                new_fd = below
+            return _rename(old_fd, old_name, new_fd, new_name)
+        finally:
+            os.close(new_fd)
+    finally:
+        os.close(old_fd)
+
+
+def run_steps(
+    root: bytes,
+    checks: Sequence[bytes],
+    steps: Sequence[tuple[bytes, bytes]],
+) -> Iterator[str]:
+    """Carry out renames below the root, in order, replacing nothing.
+
+    Before the first rename every path in ``checks`` is examined as far as
+    it exists: if one is on another filesystem than the root, nothing is
+    renamed. A rename across filesystems would fail part-way through the
+    list, and the next run would fail at the same place again.
+
+    Nothing is touched until the first outcome is asked for, and nothing at
+    all when there are no steps. A root that does not exist holds nothing,
+    so every step ends as ``"missing"``.
+
+    Args:
+        root: The backup root.
+        checks: The paths the planned moves start from and end at, relative
+            to the root, as they are before any rename.
+        steps: ``(old, new)`` pairs relative to the root, in the order to
+            carry them out.
+
+    Yields:
+        Per step ``"moved"``, ``"missing"``, ``"exists"`` or ``"symlink"``:
+        see :func:`_step`. Every outcome but ``"moved"`` leaves the backup
+        as it was.
+
+    Raises:
+        BadRequest: If a path is empty, absolute, or has an empty, ``.`` or
+            ``..`` component; raised before anything is examined.
+        RootUnusable: If the root cannot be opened for a reason other than
+            its absence.
+        CrossDevice: If a path in ``checks`` is on another filesystem;
+            raised before any rename.
+        Failed: If a step fails with an unexpected error. The steps before
+            it were carried out and stay.
+    """
+    for path in checks:
+        _check_path(path)
+    for old, new in steps:
+        _check_path(old)
+        _check_path(new)
+    if not steps:
+        return
+    root_fd = _open_root(root)
+    if root_fd is None:
+        for _ in steps:
+            yield "missing"
+        return
+    try:
+        root_dev = _device(os.fstat(root_fd))
+        for index, path in enumerate(checks):
+            if _crosses(root_fd, root_dev, path):
+                raise CrossDevice(index)
+        for index, (old, new) in enumerate(steps):
+            try:
+                outcome = _step(root_fd, old, new)
+            except OSError as e:
+                raise Failed(index, e) from e
+            yield outcome
+    finally:
         os.close(root_fd)
