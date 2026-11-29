@@ -28,9 +28,9 @@ fails a test when removed.
 beginning with `-`. CI's Ubuntu images run patched builds that refuse such a
 host themselves, and that difference failed the first CI run of 0.3.0.
 
-The pin becomes `>=3.5,<4`. conda-forge has 3.5.2 for all four platforms
-(checked 2026-11-28); the workspace's 7-day cooldown decides which build the
-lock takes. The whole suite is run against it before anything else changes,
+The pin becomes `>=3.5,<4`. conda-forge has 3.5.2 for the workspace's three
+platforms (checked 2026-11-28); the workspace's 7-day cooldown decides which
+build the lock takes. The whole suite is run against it before anything else changes,
 so that every later change is tested against the rsync CI has. A test that
 fails because of an assumption about 3.4.1 is corrected; a difference in what
 irsync itself does with the newer rsync is reported, not papered over.
@@ -155,3 +155,19 @@ session of its own, is not looked at here.
 
 A version bump, a push and the release as 0.3.1 per `RELEASING.md` happen
 only when the owner says so.
+
+## Amended while implementing
+
+Each entry is a place where what was done differs from the text above, for
+the owner to confirm or reverse.
+
+- **Change 1 needed a second line in `pixi.toml`.** conda-forge's rsync 3.5
+  builds for macOS declare `__osx >=13.3`, and pixi assumes macOS 13.0 unless
+  told otherwise, so with the new pin alone the two macOS platforms did not
+  solve. `[system-requirements] macos = "13.3"` was added: on a Mac older
+  than 13.3, `pixi install` now refuses. The alternative, pinning 3.5 for
+  Linux only, would leave a Mac's environment on the unpatched 3.4.1. The lock
+  took rsync 3.5.2 (build `_1`; build `_2`, three days old, is inside the
+  cooldown) with three new libraries it needs (`libidn2`, `libunistring`, and
+  `libintl` or `libgcc-ng`) and `lz4-c` 1.11.1. The suite passed unchanged
+  against it: 818 passed, 4 skipped.

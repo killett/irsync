@@ -17,6 +17,12 @@ exclude-newer = "7d"
 [pypi-exclude-newer]
 drivecfg = "0d"
 
+# conda-forge's rsync 3.5 builds for macOS declare `__osx >=13.3`, and pixi
+# assumes macOS 13.0 unless told otherwise, so without this the macOS
+# platforms do not solve.
+[system-requirements]
+macos = "13.3"
+
 [dependencies]
 python = ">=3.12,<3.14"
 ruff = "*"
@@ -24,7 +30,7 @@ mypy = "*"
 pytest = "*"
 pytest-cov = "*"
 pre-commit = "*"
-rsync = ">=3.4.1,<4"
+rsync = ">=3.5,<4"
 python-dotenv = ">=1.2.2,<2"
 httpx = ">=0.28.1,<0.29"
 pydantic = ">=2.13.4,<3"
