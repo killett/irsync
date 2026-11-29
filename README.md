@@ -93,6 +93,10 @@ login directory, or `~/...`. A path beginning with `~otheruser`, rsync's
 daemon syntax (`host::module`) and a host in brackets (`[2001:db8::1]:/path`)
 get no helper.
 
+An endpoint with a stray `[` before its first colon, such as `a[b:/x`, is
+refused: irsync would take it for a remote one, but rsync reads it as a local
+folder. Write `./a[b:/x` if a local folder is what you mean.
+
 ## Configuration
 
 irsync can also take shorthands — a drive id, a named endpoint such as `~` or

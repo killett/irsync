@@ -206,6 +206,23 @@ class TestResolveEndpoints:
         with pytest.raises(ValueError, match="must not begin with '-'"):
             resolve_endpoints(*args, basic_options)
 
+    @pytest.mark.parametrize("side", ["source", "destination"])
+    def test_an_endpoint_rsync_reads_as_a_local_path_is_rejected(
+        self, basic_options, tmp_path, side
+    ):
+        # Behavior: an endpoint with a stray "[", which irsync takes for
+        # remote and rsync for a local path, is refused when the endpoints
+        # are resolved, on either side.
+        # Bug caught: refusing it only as a destination, or only inside the
+        # helper, would let a "remote" source through: irsync skips its
+        # local checks (the lock, the snapshot) while rsync reads a folder
+        # below the current directory.
+        stray = "a[b:/x"
+        args = (stray, str(tmp_path)) if side == "source" else (str(tmp_path), stray)
+
+        with pytest.raises(ValueError, match="reads it as a local path"):
+            resolve_endpoints(*args, basic_options)
+
     def test_source_inside_dest_rejected(self, basic_options, tmp_path):
         outer = tmp_path / "outer"
         outer.mkdir()

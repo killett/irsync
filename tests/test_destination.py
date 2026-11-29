@@ -415,6 +415,10 @@ class TestRemoteDestination:
                 "u@[2001:db8::1]:/x",
                 "a host in brackets is not served by the helper yet",
             ),
+            ("[a@b]:/x", "a host in brackets is not served by the helper yet"),
+            ("u@[a@b]:/x", "a host in brackets is not served by the helper yet"),
+            ("[a@b]::module", "a host in brackets is not served by the helper yet"),
+            ("a[b:/x", "rsync reads it as a local path"),
         ],
     )
     def test_an_endpoint_the_helper_cannot_serve_starts_no_ssh(
@@ -423,12 +427,19 @@ class TestRemoteDestination:
         # Behavior: a daemon destination has no shell, "~name" is not a
         # path the helper resolves, and a host in brackets (an IPv6
         # address) is split at its first colon: all fail like a helper
-        # that cannot run, without a connection.
+        # that cannot run, without a connection. So does any other
+        # endpoint whose user and host rsync reads otherwise than the
+        # helper's ssh would be given them.
         # Bug caught: opening "~other/x" as a folder named "~other" would
         # rename in a tree rsync never syncs; "[2001:db8::1]:/x" started
         # ssh for a host named "[2001" and got refusal (b), which does not
         # name --no-remote-helper, and "[::1]:/x" was given the daemon
-        # reason.
+        # reason. A rule that looks for "[" after the last "@" before the
+        # first colon sees "b]" in "[a@b]:/x" and serves it: the helper's
+        # ssh is given "[a@b]" while rsync hands its own "-l a b" (rsync
+        # 3.4.1 and 3.5.2, 2026-11-28), so the helper would look and rename
+        # on another machine than rsync writes to. "a[b:/x" rsync reads as
+        # a local path and starts no ssh at all.
         far = RemoteDestination(spec)
 
         for use in (far.ready, lambda: far.look(["a"])):
@@ -441,6 +452,21 @@ class TestRemoteDestination:
     def test_a_tilde_that_means_home_or_is_just_a_name_is_served(self, spec):
         # Bug caught: refusing every "~" would refuse host:~/backup, the
         # commonest way to write a remote path.
+        assert RemoteDestination(spec)._no_helper is None
+
+    @pytest.mark.parametrize(
+        "spec", ["nas:/x/[a]/y", "u@nas:/a@b", "nas:[x]", "a]b:/x", "a@b@nas:/x"]
+    )
+    def test_a_bracket_or_an_at_sign_that_rsync_reads_as_the_helper_does_is_served(
+        self, spec
+    ):
+        # Behavior: an endpoint is served when rsync hands its ssh the very
+        # user and host that precede the first colon, whatever the path
+        # holds.
+        # Bug caught: an over-broad fix (refusing any "[", "]" or second
+        # "@" in the endpoint) would turn away a path with brackets in it.
+        # Expected values: for each spelling rsync 3.5.2 handed a stand-in
+        # ssh what precedes the first colon (2026-11-28).
         assert RemoteDestination(spec)._no_helper is None
 
 

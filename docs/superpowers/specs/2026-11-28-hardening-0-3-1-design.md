@@ -171,3 +171,20 @@ the owner to confirm or reverse.
   cooldown) with three new libraries it needs (`libidn2`, `libunistring`, and
   `libintl` or `libgcc-ng`) and `lz4-c` 1.11.1. The suite passed unchanged
   against it: 818 passed, 4 skipped.
+- **Change 3: the SIGTERM case of the rsync phase got a real test too.** The
+  design asked for SIGHUP; the new test in `test_rsync_runner.py` sends each
+  signal to a real process inside `run_real_sync`, where SIGTERM had only
+  been tested with fakes. SIGHUP did leave the stand-in rsync running before
+  the change, which had been believed and not run.
+- **Change 4: the rule is "the two readings agree", and it reaches a little
+  further than the two findings.** `_why_no_helper` serves an endpoint only
+  where `paths.rsync_userhost` (renamed from `_rsync_userhost`, now used
+  outside `paths.py`) returns exactly what precedes the first colon. Two
+  consequences beyond the design's text: `[a@b]::module` is now refused with
+  the bracketed-host reason, where it was given the daemon reason; and a
+  `RemoteDestination` made for a stray-`[` endpoint without going through
+  `check_remote` refuses with "rsync reads it as a local path". The message
+  of the `check_remote` refusal names the `[` before the first colon as the
+  cause. A first backup to a bracketed host still runs without the helper,
+  as before: with no baseline there is nothing to look at or replay, so the
+  helper is never asked (seen on scratch folders, 2026-11-28).

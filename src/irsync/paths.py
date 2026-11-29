@@ -51,11 +51,13 @@ _RSYNC_URL_RE: re.Pattern[str] = re.compile(
 _RSYNC_SHELL_RE: re.Pattern[str] = re.compile(_RSYNC_HOSTSPEC + ":")
 
 
-def _rsync_userhost(spec: str) -> str | None:
+def rsync_userhost(spec: str) -> str | None:
     """Return the ``[user@]host`` that rsync reads from an endpoint.
 
     It differs from :func:`split_remote`'s for a host in brackets and for an
-    ``rsync://`` URL; see the patterns above.
+    ``rsync://`` URL; see the patterns above. An endpoint with a ``[`` that
+    does not open a bracketed host, such as ``a[b:/x``, rsync reads as a
+    local path although :func:`is_rsync_remote` takes it for remote.
 
     Args:
         spec: An endpoint as typed.
@@ -74,8 +76,9 @@ def _rsync_userhost(spec: str) -> str | None:
 
 
 def check_remote(spec: str | Path) -> None:
-    """Refuse a remote endpoint whose user or host ssh would read as an option.
+    """Refuse a remote endpoint that ssh or rsync would read another way.
 
+    First, one whose user or host ssh would read as an option.
     ssh takes an argument that begins with ``-`` as an option wherever it
     stands, so a host such as ``-oProxyCommand=...`` would run a command on
     this machine. The endpoint reaches ssh read in two ways, and both are
@@ -91,6 +94,10 @@ def check_remote(spec: str | Path) -> None:
     In both, the user is what precedes the last ``@`` (rsync hands it to ssh
     after ``-l``) and the host what follows it.
 
+    Second, one that rsync does not read as remote at all: irsync would skip
+    its checks of a local endpoint and ask a machine about the backup while
+    rsync reads or writes a folder below the current directory.
+
     Args:
         spec: A remote endpoint: ``[user@]host:path``, ``[user@]host::module``
             (the host may be in brackets), or
@@ -98,10 +105,11 @@ def check_remote(spec: str | Path) -> None:
 
     Raises:
         ValueError: If, in either reading, the user or the host begins with
-            ``-``.
+            ``-``; or if rsync reads ``spec`` as a local path.
     """
     text = os.fspath(spec)
-    for userhost in (split_remote(text)[0], _rsync_userhost(text)):
+    as_rsync_reads = rsync_userhost(text)
+    for userhost in (split_remote(text)[0], as_rsync_reads):
         if userhost is None:
             continue
         user, _, host = userhost.rpartition("@")
@@ -110,6 +118,13 @@ def check_remote(spec: str | Path) -> None:
                 f"Refusing the remote endpoint {text!r}: a user or host "
                 "name must not begin with '-', which ssh would read as an option."
             )
+    if as_rsync_reads is None:
+        raise ValueError(
+            f"Refusing the endpoint {text!r}: irsync would take it for a "
+            "remote one, but rsync reads it as a local path, because of the "
+            "'[' before its first colon. For a local folder of that name, "
+            f"write './{text}'."
+        )
 
 
 def ensure_local_dir(pathlike: str | Path) -> Path:

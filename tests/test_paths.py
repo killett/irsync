@@ -11,6 +11,7 @@ from irsync.paths import (
     check_remote,
     ensure_local_dir,
     is_rsync_remote,
+    rsync_userhost,
     split_remote,
     with_trailing_slash,
 )
@@ -109,10 +110,19 @@ _SPELLINGS_FOR_RSYNC = [
     "rsync://u@h.invalid:873/mod",
     "rsync://[::1]:873/mod",
     "rsync://-oX=y:abc/mod",  # not a port: rsync reads host "rsync"
+    "[a@b.invalid]:/x",  # the brackets hold the user as well: -l a b.invalid
+    "u@[a@b.invalid]:/x",  # -l u@a b.invalid
+    "a]b.invalid:/x",
+    "h.invalid:/x/[a]/y",
     # rsync reads a local path and starts no ssh.
     "x[-a]:/x",
     "[a]@-b:/x",
     "-[::1]:/x",
+    "a[b:/x",
+    "[a]@h.invalid:/x",
+    "[ab:/x",
+    "u@[h.invalid:/x",
+    "[h.invalid]x:/x",
 ]
 
 # rsync starts no ssh for these, but irsync's own ssh is handed what precedes
@@ -305,11 +315,41 @@ class TestCheckRemote:
         # each spelling (2026-11-28).
         assert check_remote(spec) is None
 
+    @pytest.mark.parametrize(
+        "spec",
+        [
+            "a[b:/x",
+            "[a]@host:/x",
+            "x[-a]:/x",
+            "[ab:/x",  # a bracket that is never closed
+            "u@[host:/x",
+            "[host]x:/x",  # text between the bracket and the colon
+        ],
+    )
+    def test_an_endpoint_rsync_reads_as_a_local_path_is_refused(self, spec):
+        # Behavior: an endpoint that irsync takes for remote and rsync reads
+        # as a local path is refused, and the refusal says how to write a
+        # local folder of that name.
+        # Bug caught: irsync treats such a destination as remote (no
+        # first-backup check, the helper asking a machine named "a[b")
+        # while rsync copies into a folder below the current directory.
+        # Expected values: rsync 3.4.1 and 3.5.2 started no ssh for any of
+        # these (2026-11-28); "./" in front keeps both from reading a host.
+        assert is_rsync_remote(spec)
+        with pytest.raises(ValueError, match="reads it as a local path") as excinfo:
+            check_remote(spec)
+
+        assert f"'./{spec}'" in str(excinfo.value)
+        assert not is_rsync_remote(f"./{spec}")
+
     def test_the_rule_agrees_with_the_real_rsync(self, tmp_path, monkeypatch):
         # Behavior: for every spelling in _SPELLINGS_FOR_RSYNC, check_remote
         # refuses exactly when the real rsync reads a user or machine
         # beginning with "-", as source or as destination, or when the
-        # spelling is one irsync's own ssh would be handed so. An rsync
+        # spelling is one irsync's own ssh would be handed so; otherwise it
+        # refuses a spelling as a local path exactly when the real rsync
+        # starts no ssh for it; and where rsync does start ssh, the user and
+        # machine it hands over are the ones rsync_userhost reads. An rsync
         # shows what it read in one of two ways: it hands ssh the name, or
         # (3.5.0, and patched 3.2.7 and 3.4.1) it turns the machine away
         # itself and says so.
@@ -351,19 +391,39 @@ class TestCheckRemote:
                 role: _what_rsync_hands_ssh(rsync, spec, role, tmp_path)
                 for role in ("source", "destination")
             }
-            expected = spec in _REFUSED_FOR_IRSYNCS_OWN_SSH or any(
+            dash = spec in _REFUSED_FOR_IRSYNCS_OWN_SSH or any(
                 names == _HOST_REFUSED_BY_RSYNC
                 or (names is not None and any(n.startswith("-") for n in names))
                 for names in handed.values()
             )
+            if dash:
+                expected = "dash"
+            elif handed["destination"] is None:
+                expected = "local path"
+            else:
+                expected = "accepted"
             try:
                 check_remote(spec)
             except ValueError as refusal:
-                refused = "must not begin with '-'" in str(refusal)
+                if "must not begin with '-'" in str(refusal):
+                    refused = "dash"
+                elif "reads it as a local path" in str(refusal):
+                    refused = "local path"
+                else:
+                    refused = str(refusal)
             else:
-                refused = False
+                refused = "accepted"
             if refused != expected or handed["source"] != handed["destination"]:
                 disagreements.append((spec, handed, f"refused={refused}"))
+            names = handed["destination"]
+            read = rsync_userhost(spec)
+            if isinstance(names, tuple):
+                # rsync splits the user from the machine at the last "@".
+                user, _, machine = (read or "").rpartition("@")
+                if read is None or (user, machine) != names:
+                    disagreements.append((spec, handed, f"read={read!r}"))
+            elif names is None and read is not None:
+                disagreements.append((spec, handed, f"read={read!r}"))
 
         assert disagreements == []
 

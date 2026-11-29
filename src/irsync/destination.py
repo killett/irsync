@@ -12,7 +12,7 @@ from typing import Protocol, cast
 
 from irsync import dest_helper, remote
 from irsync.display import display_name
-from irsync.paths import split_remote
+from irsync.paths import rsync_userhost, split_remote
 from irsync.replay import (
     CrossDeviceMoveError,
     ReplayResult,
@@ -218,11 +218,20 @@ def _why_no_helper(spec: str, path: str) -> str | None:
         spec: The endpoint as the user gave it.
         path: Its path part, after the first colon.
     """
-    if spec.partition(":")[0].rpartition("@")[2].startswith("["):
-        # An IPv6 address, which rsync takes out of its brackets; split at
+    if spec[:8].lower() == "rsync://":
+        return "an rsync daemon destination has no shell to run it in"
+    # The helper's ssh is given what precedes the first colon. It may run
+    # only where rsync hands its own ssh the same user and host, or the
+    # helper would look and rename on another machine than rsync writes to.
+    as_rsync_reads = rsync_userhost(spec)
+    if as_rsync_reads is None:
+        return "rsync reads it as a local path, not as a remote one"
+    if as_rsync_reads != split_remote(spec)[0]:
+        # A host in brackets (an IPv6 address, or a name with the user
+        # inside them), which rsync takes out of its brackets; split at
         # the first colon it gives no host the helper could reach.
         return "a host in brackets is not served by the helper yet"
-    if spec[:8].lower() == "rsync://" or path.startswith(":"):
+    if path.startswith(":"):
         return "an rsync daemon destination has no shell to run it in"
     if path.startswith("~") and path != "~" and not path.startswith("~/"):
         return "its path begins with ~name, which the helper does not resolve"

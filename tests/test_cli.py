@@ -204,6 +204,36 @@ def test_identical_source_and_destination_exits_cleanly(tmp_path):
     assert "Traceback" not in result.stderr
 
 
+def test_a_destination_rsync_reads_as_a_local_path_exits_cleanly(tmp_path):
+    # Behavior: a destination with a stray "[" ends the run with status 2
+    # and a refusal that names the endpoint, before rsync is started, with
+    # or without --no-remote-helper.
+    # Bug caught: without the refusal irsync runs rsync, which reads
+    # "a[b:/x" as a local path and creates the folder "a[b:" below the
+    # current directory, while irsync reports a remote backup.
+    # Expected values: status 2, the endpoint in the message, and a working
+    # directory in which nothing was created.
+    src, cwd = tmp_path / "src", tmp_path / "cwd"
+    src.mkdir()
+    cwd.mkdir()
+    (src / "f").write_text("f")
+    for flags in (["--yes"], ["--yes", "--no-remote-helper"]):
+        result = subprocess.run(
+            [sys.executable, "-m", "irsync", str(src), "a[b:/x", *flags],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=ENV,
+            cwd=cwd,
+        )
+
+        assert result.returncode == 2
+        assert "Traceback" not in result.stderr
+        assert "'a[b:/x'" in result.stderr
+        assert "reads it as a local path" in result.stderr
+        assert list(cwd.iterdir()) == []
+
+
 def _isolated_env(tmp_path, **overrides):
     """Return an env whose config discovery can only fail: no file anywhere.
 
