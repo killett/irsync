@@ -444,7 +444,10 @@ def _step(root_fd: int, old: bytes, new: bytes) -> str:
                 return "missing"
             for name in new_parts[reached:]:
                 try:
-                    os.mkdir(name, dir_fd=new_fd)
+                    # For the owner only: rsync sets the real mode afterwards,
+                    # and until it has, the umask must not open what the
+                    # source may keep private.
+                    os.mkdir(name, 0o700, dir_fd=new_fd)
                 except FileExistsError:
                     pass  # a non-directory in the way, or made since the walk
                 try:

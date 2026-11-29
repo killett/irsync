@@ -3,6 +3,7 @@
 import errno
 import io
 import os
+import stat
 from pathlib import Path
 
 import pytest
@@ -428,6 +429,28 @@ class TestSteps:
         moved = tmp_path / "deep" / "nested" / "b.txt"
         assert (moved.stat().st_ino, moved.read_bytes()) == (ino, b"12345")
         assert not (tmp_path / "a.txt").exists()
+
+    def test_parents_made_on_the_way_are_for_the_owner_only(self, tmp_path):
+        # Behavior: every directory a step creates has mode 0700, whatever
+        # the umask would allow; rsync sets its real mode afterwards.
+        # Bug caught: os.mkdir's default mode leaves the choice to the
+        # umask (0755 under 022), so a directory that is private on the
+        # source can be listed on the backup until rsync has corrected it,
+        # and for good if rsync then fails.
+        # Expected values: 0700 from the design; the umask is cleared, so a
+        # directory has exactly the mode the helper asked for (0777 before).
+        _file(tmp_path / "a.txt")
+        before = os.umask(0)
+        try:
+            assert _steps(tmp_path, ("a.txt", "deep/nested/b.txt")) == ["moved"]
+        finally:
+            os.umask(before)
+
+        modes = [
+            stat.S_IMODE((tmp_path / made).stat().st_mode)
+            for made in ("deep", "deep/nested")
+        ]
+        assert modes == [0o700, 0o700]
 
     def test_steps_run_in_order_each_on_what_the_last_one_left(self, tmp_path):
         # Behavior: a directory is renamed with its contents, and a later

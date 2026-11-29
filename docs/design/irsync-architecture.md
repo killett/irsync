@@ -938,7 +938,10 @@ the remote's `python3`.
 - **Operations.** Below the root it opens directories, examines entries
   (`lstat`), creates directories and renames. It has no code that deletes,
   opens a file, or writes one; a test pins the `os` calls it uses. rsync stays
-  the only thing that deletes or changes a file on a backup.
+  the only thing that deletes or changes a file on a backup. A directory it
+  creates has mode `0700`, whatever the umask would allow, so that a folder
+  the source keeps private is not open on the backup in the meantime; rsync
+  sets its real mode afterwards (0.3.1).
 - **Paths.** Relative, with no empty, `.` or `..` component. One bad path
   rejects a whole request before anything is touched, whatever `read_snapshot`
   already refused (AD-4).

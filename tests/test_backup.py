@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -422,6 +423,43 @@ class TestRenameOptimization:
         assert dest_file_new.read_bytes() == old_content
         # Old path is gone on dest too
         assert not dest_file_old.exists()
+
+    def test_a_folder_the_replay_made_ends_with_its_source_mode(
+        self, tmp_path, basic_options
+    ):
+        # Behavior: a file moved into a new folder is renamed on the backup
+        # into a folder the replay makes (mode 0700), and rsync then gives
+        # that folder the mode it has on the source.
+        # Bug caught: if rsync stopped setting directory modes (its -a
+        # dropped, or the new folder left out of its pass), every folder the
+        # replay makes would stay 0700 on the backup, closed to a group that
+        # can read it on the source.
+        # Expected values: 0750, set on the source by chmod, which no umask
+        # touches and which is neither the replay's 0700 nor a default; the
+        # kept inode shows the replay, not rsync, put the file there.
+        src, dest = tmp_path / "src", tmp_path / "dest"
+        src.mkdir()
+        dest.mkdir()
+        (src / "a.txt").write_bytes(b"12345")
+
+        def backup() -> int:
+            return run_backup(
+                source_arg=str(src),
+                destination_arg=str(dest),
+                options=basic_options,
+                args=_args(),
+            )
+
+        assert backup() == 0
+        inode = inode_for(dest / "a.txt")
+        (src / "shared").mkdir()
+        (src / "shared").chmod(0o750)
+        (src / "a.txt").rename(src / "shared" / "a.txt")
+
+        assert backup() == 0
+
+        assert inode_for(dest / "shared" / "a.txt") == inode
+        assert stat.S_IMODE((dest / "shared").stat().st_mode) == 0o750
 
     def test_no_remote_helper_changes_nothing_for_a_local_destination(
         self, tmp_path, basic_options, caplog
