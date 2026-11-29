@@ -14,6 +14,7 @@ import pytest
 
 from irsync.backup import (
     EXIT_REFUSED,
+    _failed_at,
     _format_first_run_preview,
     _format_preview,
     _format_size,
@@ -1086,6 +1087,41 @@ class TestAFailedReplayStepIsRefused:
         assert (dest / "a.txt").read_text() == "hello"
         assert not (dest / "b.txt").exists()
         assert (src / SNAPSHOT_FILENAME).read_bytes() == snapshot
+
+    @pytest.mark.parametrize(
+        ("error", "expected"),
+        [
+            (
+                OSError(
+                    13, "Permission denied", "/b/old\x1b[31m", None, "/b/new\nline"
+                ),
+                "/b/old\\x1b[31m -> /b/new\\nline",
+            ),
+            (
+                OSError(
+                    13, "Permission denied", b"/b/old\x1b[2J\xff", None, b"/b/n\x07"
+                ),
+                "/b/old\\x1b[2J\\xff -> /b/n\\x07",
+            ),
+            (OSError(20, "Not a directory", "/b/only\x1b[0m"), "/b/only\\x1b[0m"),
+            (OSError(5, "Input/output error"), "nas:/back\\x1b[1mup"),
+        ],
+        ids=["both paths", "both paths as bytes", "one path", "no path"],
+    )
+    def test_the_refusal_names_the_failed_step_with_every_name_escaped(
+        self, error, expected
+    ):
+        # Behavior: what the "replay failed" refusal names (the old path,
+        # the new path, or the destination when the error carries no path)
+        # is escaped as every name in irsync's output is (AD-34).
+        # Bug caught: without display_name on any one of the three, a file
+        # name with an ESC or a newline in it writes control sequences, or
+        # a line of its own, to the terminal through the refusal; a mutant
+        # that dropped the call survived the suite (final review N1,
+        # 2026-11-28).
+        # Expected values: by hand from AD-34's rule: ESC as \x1b, newline
+        # as \n, BEL as \x07, an undecodable byte as \xNN.
+        assert _failed_at(error, "nas:/back\x1b[1mup") == expected
 
 
 class TestProvenanceMismatchRejected:

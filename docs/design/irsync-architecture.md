@@ -38,9 +38,10 @@ A single run proceeds as follows:
    cannot be asked, and its diff reports no moves (AD-37).
 3. **Replay detected moves on the dest.** The renames are planned locally
    (`plan_replay`) and carried out on the dest tree by `dest_helper` (nothing
-   overwritten: the kernel refuses on Linux, elsewhere the helper looks first;
-   no symlinked directory followed; a cross-filesystem check before the first
-   rename; AD-40) **before** rsync runs, so rsync sees files
+   overwritten: the kernel refuses where Linux has `renameat2` and the
+   filesystem takes its no-replace flag, everywhere else the helper looks
+   first; no symlinked directory followed; a cross-filesystem check before the
+   first rename; AD-40) **before** rsync runs, so rsync sees files
    already in their new locations.
    The orchestrator reaches it through `Destination.replay` (AD-38): in this
    process for a local destination, over ssh for a remote one (AD-39). When

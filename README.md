@@ -77,8 +77,10 @@ Nothing is installed on the remote and nothing is left there.
   has to work without a passphrase prompt (an agent, or a key without one).
 - **What the helper can do.** Inside the backup it looks at entries, creates
   folders and renames. It cannot delete, and cannot read or write file
-  contents. It does not overwrite: on Linux the kernel refuses, and elsewhere
-  the helper looks first. It never follows a symlinked folder. No file name is
+  contents. It does not overwrite: where Linux and the backup's filesystem
+  have a rename that will not replace (`renameat2`), the kernel refuses;
+  everywhere else, macOS included, the helper looks first and then renames.
+  It never follows a symlinked folder. No file name is
   ever passed to a remote shell, and nothing the remote sends back is printed
   unescaped.
 - **When it runs.** Only when a run has moves to replay, or has to check what
