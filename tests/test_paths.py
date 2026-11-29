@@ -412,6 +412,9 @@ class TestCheckRemote:
             if dash:
                 expected = "dash"
             elif handed["destination"] is None:
+                # No ssh was started: rsync read a local path. (It starts
+                # none for a daemon endpoint without a module either, such
+                # as "host::/x"; no spelling in the list is one.)
                 expected = "local path"
             else:
                 expected = "accepted"

@@ -25,7 +25,7 @@ from irsync.remote import (
     read_reply,
 )
 
-from .conftest import HELPER_PYTHON
+from .conftest import DEFAULT_SIGNALS, HELPER_PYTHON
 from .conftest import alive as _alive
 from .conftest import end_group as _end_group
 from .conftest import pid_when_up as _pid_when_up
@@ -527,6 +527,8 @@ class TestCall:
             remote.call(_waits(tmp_path / "pid"), _HELLO, host="nas")
 
         assert [proc.poll() is not None for proc in started] == [True]
+        # No thread was started to close ssh's input, so call closed it.
+        assert [proc.stdin.closed for proc in started] == [True]
 
     @pytest.mark.parametrize(
         "signum", [signal.SIGTERM, signal.SIGHUP], ids=["SIGTERM", "SIGHUP"]
@@ -545,7 +547,7 @@ class TestCall:
         pidfile = tmp_path / "pid"
         src = str(Path(remote.__file__).parents[1])
         script = (
-            "import sys\n"
+            DEFAULT_SIGNALS + "import sys\n"
             f"sys.path.insert(0, {src!r})\n"
             "from irsync import remote\n"
             f"remote.call({_waits(pidfile)!r}, remote.encode_request('hello', b'/b'),"
@@ -565,6 +567,78 @@ class TestCall:
             with contextlib.suppress(subprocess.TimeoutExpired):
                 irsync.wait(timeout=5)
             _end_group(pidfile)
+
+    def test_a_second_signal_does_not_stop_the_ending_of_ssh(self, tmp_path):
+        # Behavior: a second signal that arrives while call is ending ssh
+        # changes nothing: call still waits for ssh and kills it when it
+        # will not go.
+        # Bug caught: a handler that raises on every delivery interrupts
+        # the wait between SIGTERM and SIGKILL, irsync exits at once and
+        # the ssh that ignored SIGTERM stays (reproduced 2026-11-28: SIGHUP
+        # twice, 0.5 s apart). A closed terminal sends SIGHUP twice.
+        # Expected values: the stand-in ignores SIGTERM, so only the
+        # SIGKILL that follows the wait (1 s here) ends it; the second
+        # signal lands 0.3 s into that wait. It is gone once irsync exited.
+        pidfile = tmp_path / "pid"
+        src = str(Path(remote.__file__).parents[1])
+        stubborn = _waits(pidfile, ignores_sigterm=True)
+        script = (
+            DEFAULT_SIGNALS + "import sys\n"
+            f"sys.path.insert(0, {src!r})\n"
+            "from irsync import remote\n"
+            "remote._KILL_WAIT = 1.0\n"
+            f"remote.call({stubborn!r}, remote.encode_request('hello', b'/b'),"
+            " host='nas')\n"
+        )
+        irsync = subprocess.Popen([sys.executable, "-I", "-c", script])
+        try:
+            pid = _pid_when_up(pidfile)
+            time.sleep(0.2)  # the stand-in is ignoring SIGTERM by now
+            irsync.send_signal(signal.SIGHUP)
+            time.sleep(0.3)
+            irsync.send_signal(signal.SIGTERM)
+            irsync.wait(timeout=20)
+            assert not _alive(pid), "the helper's ssh outlived irsync"
+        finally:
+            irsync.kill()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                irsync.wait(timeout=5)
+            _end_group(pidfile)
+
+    def test_the_threads_leave_the_signals_to_the_main_thread(self, monkeypatch):
+        # Behavior: the two threads call starts have SIGTERM, SIGHUP and
+        # SIGINT blocked, so the kernel hands each to the main thread and
+        # its read is interrupted; the main thread's own mask is unchanged.
+        # Bug caught: a signal the kernel hands to one of those threads
+        # does not interrupt the main thread's read, and irsync waits on
+        # the remote as if nothing had been sent (10 of 200 runs with
+        # SIGHUP and SIGTERM 100 µs apart, 2026-11-28). Blocking them in
+        # the main thread instead would make irsync deaf to them for good.
+        # Expected values: each thread's signal mask, read inside it.
+        wanted = {signal.SIGTERM, signal.SIGHUP, signal.SIGINT}
+        masks: dict[str, set[int | signal.Signals]] = {}
+        feed, keep_tail = remote._feed, remote._keep_tail
+
+        def recording(name, func):
+            def target(*args):
+                masks[name] = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+                return func(*args)
+
+            return target
+
+        monkeypatch.setattr(remote, "_feed", recording("feeder", feed))
+        monkeypatch.setattr(remote, "_keep_tail", recording("drainer", keep_tail))
+        before = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+
+        reply = remote.call(_says("irsync-helper 1 3.11", "ok"), _HELLO, host="nas")
+
+        assert reply == Reply((), b"ok", 0)
+        assert {name: mask & wanted for name, mask in masks.items()} == {
+            "feeder": wanted,
+            "drainer": wanted,
+        }
+        assert signal.pthread_sigmask(signal.SIG_BLOCK, []) == before
+        assert not before & wanted
 
     @pytest.mark.parametrize(
         "signum", [signal.SIGTERM, signal.SIGHUP], ids=["SIGTERM", "SIGHUP"]

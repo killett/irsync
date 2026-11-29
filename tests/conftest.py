@@ -206,17 +206,33 @@ def inode_for(path: Path) -> int:
     return path.stat().st_ino
 
 
-def waiting_stand_in(pidfile: Path) -> list[str]:
-    """Return a stand-in for ssh or rsync that writes its pid to ``pidfile``, then waits a minute."""
-    return [
-        sys.executable,
-        "-c",
-        "import os, time\n"
-        f"with open({f'{pidfile}.tmp'!r}, 'w') as f:\n"
-        "    f.write(str(os.getpid()))\n"
-        f"os.replace({f'{pidfile}.tmp'!r}, {str(pidfile)!r})\n"
-        "time.sleep(60)\n",
+DEFAULT_SIGNALS = (
+    "import signal\n"
+    "signal.signal(signal.SIGHUP, signal.SIG_DFL)\n"
+    "signal.signal(signal.SIGTERM, signal.SIG_DFL)\n"
+)
+"""Opens a script that plays irsync in a child process: the child must not
+inherit an ignored SIGHUP or SIGTERM from whatever runs the tests (``nohup``,
+some CI runners), or a test that sends it one would wait for nothing."""
+
+
+def waiting_stand_in(pidfile: Path, *, ignores_sigterm: bool = False) -> list[str]:
+    """Return a stand-in for ssh or rsync that writes its pid to ``pidfile``, then waits a minute.
+
+    Args:
+        pidfile: Where the stand-in writes its pid once it is up.
+        ignores_sigterm: Make it ignore SIGTERM, so that only SIGKILL ends it.
+    """
+    lines = [
+        "import os, signal, time",
+        f"with open({f'{pidfile}.tmp'!r}, 'w') as f:",
+        "    f.write(str(os.getpid()))",
+        f"os.replace({f'{pidfile}.tmp'!r}, {str(pidfile)!r})",
+        "time.sleep(60)",
     ]
+    if ignores_sigterm:
+        lines.insert(1, "signal.signal(signal.SIGTERM, signal.SIG_IGN)")
+    return [sys.executable, "-c", "\n".join(lines) + "\n"]
 
 
 def pid_when_up(pidfile: Path, within: float = 10.0) -> int:

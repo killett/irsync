@@ -15,7 +15,13 @@ from irsync.options import Options
 from irsync.rsync_runner import build_rsync_command, exclude_matcher, run_real_sync
 from irsync.snapshot import snapshot_tree
 
-from .conftest import alive, end_group, pid_when_up, waiting_stand_in
+from .conftest import (
+    DEFAULT_SIGNALS,
+    alive,
+    end_group,
+    pid_when_up,
+    waiting_stand_in,
+)
 
 
 class TestBuildRsyncCommand:
@@ -451,7 +457,7 @@ class TestRunRealSyncIsolation:
         pidfile = tmp_path / "pid"
         src = str(Path(rsync_runner.__file__).parents[1])
         script = (
-            "import sys\n"
+            DEFAULT_SIGNALS + "import sys\n"
             f"sys.path.insert(0, {src!r})\n"
             "from irsync.rsync_runner import run_real_sync\n"
             f"run_real_sync({waiting_stand_in(pidfile)!r})\n"
@@ -464,6 +470,42 @@ class TestRunRealSyncIsolation:
             deadline = time.monotonic() + 5
             while alive(pid) and time.monotonic() < deadline:
                 time.sleep(0.05)
+            assert not alive(pid), "rsync outlived irsync"
+        finally:
+            irsync.kill()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                irsync.wait(timeout=5)
+            end_group(pidfile)
+
+    def test_a_second_signal_does_not_stop_the_ending_of_rsync(self, tmp_path):
+        # Behavior: a second SIGHUP that arrives while irsync is ending
+        # rsync changes nothing: irsync still waits for rsync and kills it
+        # when it will not go.
+        # Bug caught: a handler that raises on every delivery interrupts
+        # the wait between SIGTERM and SIGKILL, irsync exits at once and an
+        # rsync that has not ended yet stays, writing to the backup
+        # (reproduced 2026-11-28). A closed terminal sends a foreground job
+        # SIGHUP twice, a fraction of a millisecond apart.
+        # Expected values: the stand-in ignores SIGTERM, so only the
+        # SIGKILL that follows the 5 s wait ends it; the second signal
+        # lands 0.5 s into that wait. It is gone once irsync has exited.
+        pidfile = tmp_path / "pid"
+        src = str(Path(rsync_runner.__file__).parents[1])
+        stubborn = waiting_stand_in(pidfile, ignores_sigterm=True)
+        script = (
+            DEFAULT_SIGNALS + "import sys\n"
+            f"sys.path.insert(0, {src!r})\n"
+            "from irsync.rsync_runner import run_real_sync\n"
+            f"run_real_sync({stubborn!r})\n"
+        )
+        irsync = subprocess.Popen([sys.executable, "-I", "-c", script])
+        try:
+            pid = pid_when_up(pidfile)
+            time.sleep(0.2)  # the stand-in is ignoring SIGTERM by now
+            irsync.send_signal(signal.SIGHUP)
+            time.sleep(0.5)
+            irsync.send_signal(signal.SIGHUP)
+            irsync.wait(timeout=20)
             assert not alive(pid), "rsync outlived irsync"
         finally:
             irsync.kill()

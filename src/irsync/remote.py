@@ -37,7 +37,7 @@ from typing import IO
 
 from irsync import dest_helper
 from irsync.display import display_name
-from irsync.interrupts import termination_interrupts
+from irsync.interrupts import signals_kept_from_new_threads, termination_interrupts
 from irsync.ssh import ssh_program
 
 LOADER = "import sys;exec(sys.stdin.buffer.read(int(sys.stdin.buffer.readline())))"
@@ -373,13 +373,15 @@ def call(
         if proc.stdin is None or proc.stdout is None or proc.stderr is None:
             raise RuntimeError("ssh was started without its pipes")
         feeder = threading.Thread(target=_feed, args=(proc.stdin, data), daemon=True)
-        feeder.start()
-        threads.append(feeder)
         drainer = threading.Thread(
             target=_keep_tail, args=(proc.stderr, wrote), daemon=True
         )
-        drainer.start()
-        threads.append(drainer)
+        # A signal must interrupt this thread's read below, not be taken by
+        # one of the two started here.
+        with signals_kept_from_new_threads():
+            for thread in (feeder, drainer):
+                thread.start()
+                threads.append(thread)
         try:
             line = _read_line(proc.stdout)
             got_a_line = True

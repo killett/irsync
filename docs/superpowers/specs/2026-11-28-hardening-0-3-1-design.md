@@ -197,18 +197,71 @@ the owner to confirm or reverse.
 - **A README line that the design did not ask for.** The Safety section says
   what a hangup or SIGTERM does to a run, and that `nohup` lets a run outlive
   its terminal.
+- **Change 3, after the review of the branch: only the first signal
+  interrupts.** The design assumed one signal. A terminal that is really
+  closed sends a foreground job SIGHUP twice, 200 to 400 µs apart (counted on
+  a pty under an interactive bash, by the reviewer and again afterwards), and
+  the second interrupt landed in the clean-up the first had started: with a
+  second SIGHUP 0.5 s after the first, irsync exited at once and a stand-in
+  that ignores SIGTERM stayed, for rsync and for ssh alike. Under load a real
+  hangup left the stand-in rsync running in 2 of 150 runs. 0.3.0 does the
+  same for two SIGTERMs. Inside the block the handler now raises once and
+  drops what follows until the block is left; the clean-up is bounded (5 s,
+  then SIGKILL, then 2 s). The cost: where the first interrupt is lost
+  (raised inside a finalizer, whose exceptions Python ignores), the block
+  runs on deaf to SIGTERM and SIGHUP; Ctrl-C and SIGKILL still work.
+- **Change 3, after the review: signals are kept from the two threads of
+  `remote.call`.** With SIGHUP and SIGTERM 100 µs apart, irsync was still
+  waiting on the remote 3 s later in 10 of 200 runs: a signal the kernel
+  hands to the feeding or the draining thread does not interrupt the main
+  thread's read, though the handler is to run there. The threads are now
+  started with SIGTERM, SIGHUP and SIGINT blocked
+  (`interrupts.signals_kept_from_new_threads`), so each goes to the main
+  thread; 0 of 200 afterwards. SIGINT is in the set because the mechanism is
+  the same; only the other two were run.
+- **Change 3, after the review: smaller things.** The handlers are installed
+  inside the `try` that restores them, so an interrupt between the two
+  installs leaves none behind. The explicit main-thread test is gone: off
+  the main thread `signal.signal` raises `ValueError`, which was caught
+  already, and a test now fails without that. The tests that send a child
+  process a signal give it the default actions first, so they pass when the
+  suite itself runs with SIGHUP ignored (`nohup`, some CI runners); two of
+  them timed out there. `tests/test_interrupts.py` is new.
+- **Declined from the review, with the reason.** (a) Installing the handlers
+  before rsync is started in `run_real_sync`: the window that matters is
+  inside `subprocess.Popen`, which waits for the child's `exec`, and an
+  interrupt raised there leaves the child whichever comes first; what the
+  reordering would close is a few instructions. (b) A test that an ignored
+  SIGTERM is still taken over: 0.3.0 did so and this pass keeps it, but no
+  realistic fault would be caught by holding it. (c) A previous handler that
+  `signal.signal` reports as `None` (installed from C) is not put back; it
+  was not in 0.3.0 either, and irsync is not embedded anywhere.
+- **Found on the way, not changed: Ctrl-C twice.** SIGINT is not one of the
+  signals this pass handles, and a second SIGINT during the clean-up stops
+  it exactly as a second SIGHUP did (ran: 0.5 s apart, a stand-in that
+  ignores SIGTERM stayed, for rsync and for ssh). It is in `PROGRESS.md`'s
+  Open questions for the owner.
 
 ## Verified after implementation (2026-11-28)
 
 On the branch as it stands (Linux, rsync 3.5.2, Python 3.13; every "remote"
 is this machine behind a stand-in ssh):
 
-- The suite: 852 passed, 3 skipped, with coverage of 95% (`interrupts.py`,
+- The suite: 864 passed, 4 skipped, with coverage of 95% (`interrupts.py`,
   `paths.py` and `destination.py` at 100%). One of the skips comes and goes
   with the clock (two files created within one tick of the birth-time
-  clock), so some runs report one test fewer passed and one more skipped.
-- With Python 3.9.23 as the remote's `python3`: 850 passed, 4 skipped (run
-  before the last two tests were added).
+  clock), so some runs report one more passed and one fewer skipped.
+- With Python 3.9.23 as the remote's `python3`: 864 passed, 4 skipped.
+- A review of the whole branch by a reviewer who did not write it found no
+  Critical problem, one Important and five Minor; see "Amended while
+  implementing" for what each led to. The reviewer ran about 17,900
+  spellings of an endpoint through rsync 3.5.2 and found none on which
+  `rsync_userhost`, `check_remote` and `_why_no_helper` disagreed with it.
+- A terminal that is really closed (a pty under an interactive bash, the
+  job in the foreground, the master closed; the reviewer's script): the
+  stand-in outlived irsync in 0 of 80 runs for rsync and 0 of 80 for ssh,
+  and with every CPU busy in 0 of 150 for each, where the commit before the
+  review's fixes gave 2 of 150 for rsync in the same conditions.
 - The comparison with the real rsync, as extended in change 4, passes
   against rsync 3.5.2 and, with it first on `PATH`, against conda-forge's
   3.4.1, which still hands ssh a host beginning with `-`.
@@ -219,7 +272,12 @@ is this machine behind a stand-in ssh):
   SIGHUP, the local-path refusal in `check_remote`, and the same reading in
   `_why_no_helper`): 25 of 25. With the ignored-SIGHUP rule removed the
   interrupt at first ended the whole pytest run instead of failing a test;
-  the test now catches it and fails by itself.
+  the test now catches it and fails by itself. That run was on the tree
+  before the review's fixes. On the final tree all of them were removed
+  again, with six more: the bytes sent to ssh, and five for what the review
+  led to (only the first signal interrupts, the signals kept from new
+  threads, the caller's mask put back, ssh's input closed when no thread was
+  started, nothing installed off the main thread): 31 of 31.
 - Whole runs on scratch folders, with a stand-in rsync that waits during the
   real transfer: after SIGHUP, and after SIGTERM, irsync and the stand-in
   were both gone and no snapshot had been written; under `nohup`, SIGHUP
@@ -235,6 +293,6 @@ is this machine behind a stand-in ssh):
 
 Not verified, because nothing here can run it: everything the
 replay-over-ssh design lists as not verified (a real ssh server, macOS, a
-key restricted by `rrsync`); a terminal that is really closed, as opposed to
-SIGHUP sent with `kill`; and CI, which first runs these changes on a push to
-`main` or a pull request.
+key restricted by `rrsync`); a real terminal emulator or a dropped ssh
+session, as opposed to a pty closed by a script; and CI, which first runs
+these changes on a push to `main` or a pull request.
