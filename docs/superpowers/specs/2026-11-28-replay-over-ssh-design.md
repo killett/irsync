@@ -668,9 +668,11 @@ stand-in ssh):
   endpoint read as rsync reads it, the nine-digit bound on a reply's number,
   `rsync://` in any letter case, an ssh that cannot be started, a failed
   replay step, a host in brackets, and the step from a refused
-  `RENAME_NOREPLACE` to looking first.
+  `RENAME_NOREPLACE` to looking first. The twelve were removed on the final
+  tree; the seven one commit earlier (`8aeb5fc`), and the lines they guard
+  are unchanged since.
 - The suite passed with Python 3.9.23 as the remote's `python3`: 818 passed,
-  4 skipped.
+  4 skipped. This run was on the final tree (`0f79430`).
 - Every row of section 7 has at least one passing test; the plan's Task 10
   lists them (14 of 14 passed).
 - A security review of the source diff by a reviewer who did not write it
@@ -680,13 +682,14 @@ stand-in ssh):
   interrupt (AD-16). Fixed in commit `0f79430`, with a test that sends the
   signal to a real process and finds the stand-in gone; the reviewer then
   confirmed it. The Minor ones are left as they are and recorded in
-  `PROGRESS.md` under Open questions: a host in brackets that holds an `@`
-  is not refused; an endpoint with a stray `[` is a local path to rsync and
-  a remote one to irsync; rsync lets the remote shell expand `*`, `?` and
-  `[` in a remote root, which the helper takes literally; a remote that
-  says nothing keeps irsync waiting, as section 7 accepts; a local process
-  that holds ssh's standard error keeps `call` waiting; and ssh is started
-  a moment before the bytes to send are built.
+  `PROGRESS.md`, five under Open questions and the fifth listed here under
+  Gotchas: a host in brackets that holds an `@` is not refused; an endpoint
+  with a stray `[` is a local path to rsync and a remote one to irsync;
+  rsync lets the remote shell expand `*`, `?` and `[` in a remote root,
+  which the helper takes literally; a remote that says nothing keeps irsync
+  waiting, as section 7 accepts; a local process that holds ssh's standard
+  error keeps `call` waiting; and ssh is started a moment before the bytes
+  to send are built.
 
 Still not verified, because nothing here can run it: a real ssh server and
 network, macOS (the calls without `O_PATH`, the fallback as the only path),
