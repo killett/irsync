@@ -891,11 +891,14 @@ on a Python older than 3.9.
   -a -o ClearAllForwardings=yes` and `--`. A user or host that begins with `-`
   is refused when the endpoints are resolved, on either side
   (`paths.check_remote`): rsync 3.4.1 hands such a host to ssh as an option.
-  The check reads the endpoint both ways it reaches ssh: before the first
-  colon, as irsync's own ssh is given it, and as rsync reads it, which strips
-  the brackets of a host such as `[::1]`, takes `rsync://` in any letter case
-  for a URL, and, given `-e`, runs ssh for the daemon forms too. A test
-  compares the rule with what the real rsync hands a stand-in `ssh`.
+  (rsync 3.5.0, and 3.2.7 and 3.4.1 as Ubuntu patched them in May 2026, turn
+  such a host away themselves; an unpatched build, conda-forge's 3.4.1 among
+  them, still does not.) The check reads the endpoint both ways it
+  reaches ssh: before the first colon, as irsync's own ssh is given it, and as
+  rsync reads it, which strips the brackets of a host such as `[::1]`, takes
+  `rsync://` in any letter case for a URL, and, given `-e`, runs ssh for the
+  daemon forms too. A test compares the rule with what the real rsync reads:
+  the name it hands a stand-in `ssh`, or its own refusal of the host.
 - **Its own session**, ended with its whole group (AD-16).
 - **The root** is the text after `host:` as typed: absolute, relative to the
   directory the remote command starts in (where rsync resolves it too), or

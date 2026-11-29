@@ -69,7 +69,8 @@ class TestSplitRemote:
 # harmless even if a real ssh were run: ".invalid" never resolves, and
 # "-oX=y" names no ssh option.
 _SPELLINGS_FOR_RSYNC = [
-    # rsync hands ssh a user or machine that begins with "-".
+    # rsync reads a user or machine that begins with "-": it hands ssh the
+    # name, or, where it has the check, turns such a machine away itself.
     "-oX=y:/x",
     "u@-oX=y:/x",
     "-luser@h.invalid:/x",
@@ -124,6 +125,13 @@ printf '%s\\0' "$@" > {log}
 exit 255
 """
 
+# What rsync says when it turns a machine away itself and starts no ssh. It
+# does since 3.5.0, and so do 3.2.7 and 3.4.1 as Ubuntu patched them in May
+# 2026 (CI's Ubuntu images); conda-forge's 3.4.1 and Debian 12's 3.2.7 still
+# hand the name to ssh.
+_RSYNC_REFUSES_THE_HOST = b"hostnames may not start with '-'"
+_HOST_REFUSED_BY_RSYNC = "refused by rsync itself"
+
 
 def _rsync_3_or_later() -> str | None:
     """Return the rsync on PATH if its ``--version`` says 3 or later, else None."""
@@ -139,7 +147,7 @@ def _rsync_3_or_later() -> str | None:
 
 def _what_rsync_hands_ssh(
     rsync: str, spec: str, role: str, tmp_path: Path
-) -> tuple[str, str] | None:
+) -> tuple[str, str] | str | None:
     """Run rsync with ``spec`` as source or destination; return ssh's user and machine.
 
     The ``ssh`` first on PATH logs its arguments to ``tmp_path/ssh-argv`` and
@@ -147,8 +155,10 @@ def _what_rsync_hands_ssh(
     for an option of its own, so each spelling is read as an endpoint.
 
     Returns:
-        ``(user, machine)``, the user ``""`` when rsync passes no ``-l``, or
-        None when rsync started no ssh.
+        ``(user, machine)``, the user ``""`` when rsync passes no ``-l``;
+        ``_HOST_REFUSED_BY_RSYNC`` when rsync started no ssh because it
+        turned the machine away itself for beginning with ``-``; or None
+        when rsync started no ssh for any other reason.
     """
     log = tmp_path / "ssh-argv"
     log.unlink(missing_ok=True)
@@ -156,7 +166,7 @@ def _what_rsync_hands_ssh(
         operands = [f"{tmp_path / 'src'}/", spec]
     else:
         operands = [spec, f"{tmp_path / 'out'}/"]
-    subprocess.run(
+    done = subprocess.run(
         [rsync, "-a", "-e", "ssh", "--", *operands],
         cwd=tmp_path / "cwd",
         capture_output=True,
@@ -164,6 +174,8 @@ def _what_rsync_hands_ssh(
         check=False,
     )
     if not log.exists():
+        if _RSYNC_REFUSES_THE_HOST in done.stderr:
+            return _HOST_REFUSED_BY_RSYNC
         return None
     argv = log.read_text().split("\0")[:-1]
     # ssh is handed ["-l", user,] machine, then rsync's remote command.
@@ -295,14 +307,20 @@ class TestCheckRemote:
 
     def test_the_rule_agrees_with_the_real_rsync(self, tmp_path, monkeypatch):
         # Behavior: for every spelling in _SPELLINGS_FOR_RSYNC, check_remote
-        # refuses exactly when the real rsync hands ssh a user or machine
+        # refuses exactly when the real rsync reads a user or machine
         # beginning with "-", as source or as destination, or when the
-        # spelling is one irsync's own ssh would be handed so.
+        # spelling is one irsync's own ssh would be handed so. An rsync
+        # shows what it read in one of two ways: it hands ssh the name, or
+        # (3.5.0, and patched 3.2.7 and 3.4.1) it turns the machine away
+        # itself and says so.
         # Bug caught: any disagreement between the rule and rsync's parsing,
         # now or after an rsync upgrade: one direction is the hole this rule
-        # closes, the other turns away an endpoint that works.
+        # closes, the other turns away an endpoint that works. Reading only
+        # ssh's arguments made every dash machine a disagreement on an rsync
+        # that refuses them itself (CI's Ubuntu images, 2026-11-28).
         # Expected values: read off the arguments the real rsync gives a
-        # stand-in ssh, never derived from the rule.
+        # stand-in ssh and off rsync's own refusal, never derived from the
+        # rule.
         rsync = _rsync_3_or_later()
         if rsync is None:
             pytest.skip(
@@ -334,7 +352,8 @@ class TestCheckRemote:
                 for role in ("source", "destination")
             }
             expected = spec in _REFUSED_FOR_IRSYNCS_OWN_SSH or any(
-                names is not None and any(n.startswith("-") for n in names)
+                names == _HOST_REFUSED_BY_RSYNC
+                or (names is not None and any(n.startswith("-") for n in names))
                 for names in handed.values()
             )
             try:
