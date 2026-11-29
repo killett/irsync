@@ -651,3 +651,44 @@ The text above is left as approved.
   64-bit count of seconds in nanoseconds, as `lstat` gives a local
   destination, so a remote one answers the same file. The longest reply
   line is then 52 bytes, inside the 64-byte bound.
+
+## Verified after implementation (2026-11-28)
+
+On the branch as it stands after the final review's fixes and the fix below
+(Linux, rsync 3.4.1, Python 3.13; every "remote" is this machine behind a
+stand-in ssh):
+
+- Each of twelve guards, removed in turn, made a test fail (`12 of 12 guards
+  caught`): the walk's `O_NOFOLLOW`, the path check on a replay, both ways
+  of not overwriting, the whole-request rule, isolated mode, `--` before the
+  host, the refusal of a host beginning with `-`, the reply's line limit and
+  its grammar, the escaping of what a remote wrote, and the readiness check
+  before a move is listed. Seven more guards, for what was added while
+  implementing, were removed in the same way and each made a test fail: the
+  endpoint read as rsync reads it, the nine-digit bound on a reply's number,
+  `rsync://` in any letter case, an ssh that cannot be started, a failed
+  replay step, a host in brackets, and the step from a refused
+  `RENAME_NOREPLACE` to looking first.
+- The suite passed with Python 3.9.23 as the remote's `python3`: 818 passed,
+  4 skipped.
+- Every row of section 7 has at least one passing test; the plan's Task 10
+  lists them (14 of 14 passed).
+- A security review of the source diff by a reviewer who did not write it
+  found no Critical problem, one Important and six Minor. The Important one:
+  when irsync was sent SIGTERM while the helper's ssh was running, that ssh
+  was left behind, because only the rsync phase turned SIGTERM into an
+  interrupt (AD-16). Fixed in commit `0f79430`, with a test that sends the
+  signal to a real process and finds the stand-in gone; the reviewer then
+  confirmed it. The Minor ones are left as they are and recorded in
+  `PROGRESS.md` under Open questions: a host in brackets that holds an `@`
+  is not refused; an endpoint with a stray `[` is a local path to rsync and
+  a remote one to irsync; rsync lets the remote shell expand `*`, `?` and
+  `[` in a remote root, which the helper takes literally; a remote that
+  says nothing keeps irsync waiting, as section 7 accepts; a local process
+  that holds ssh's standard error keeps `call` waiting; and ssh is started
+  a moment before the bytes to send are built.
+
+Still not verified, because nothing here can run it: a real ssh server and
+network, macOS (the calls without `O_PATH`, the fallback as the only path),
+a key restricted by `rrsync`, and the `helper-floor` CI job, which first
+runs on a pull request or a push to `main`.
