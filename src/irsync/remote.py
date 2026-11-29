@@ -312,7 +312,6 @@ def _stop(proc: subprocess.Popen[bytes]) -> None:
             proc.wait(timeout=2)
 
 
-@termination_interrupts("remote helper")
 def call(
     command: Sequence[str],
     request: bytes,
@@ -325,8 +324,9 @@ def call(
 
     ssh is started in its own session, as rsync is (AD-16), and is ended
     with everything it started whenever this function is left, however it
-    is left, SIGTERM and SIGHUP included: while this function runs, each
-    raises KeyboardInterrupt (:func:`~irsync.interrupts.termination_interrupts`).
+    is left, SIGTERM and SIGHUP included: from just before ssh is started,
+    the first of them raises KeyboardInterrupt
+    (:func:`~irsync.interrupts.termination_interrupts`).
     A process in its own session has no terminal, so ssh cannot
     ask for a passphrase or password there; rsync's ssh in a real run is in
     the same position.
@@ -354,82 +354,90 @@ def call(
             a remote shell prints at login.
     """
     # Built before ssh is started: nothing may fail, or be interrupted,
-    # between the start and the try whose finally ends ssh.
+    # between the start and the try whose finally ends ssh. And before the
+    # signals are taken over: the first build imports modules, an interrupt
+    # raised inside the import system is ignored by Python, and the block
+    # below would then drop every later signal. Nothing is running yet.
     data = program() + request
     wrote = bytearray()
     threads: list[threading.Thread] = []
     got_a_line = False
-    try:
-        proc = subprocess.Popen(  # noqa: S603 — an argument list built here, no shell
-            list(command),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
-        )
-    except OSError as e:
-        raise Unreachable(host, f"cannot start ssh: {e.strerror}") from e
-    try:
-        if proc.stdin is None or proc.stdout is None or proc.stderr is None:
-            raise RuntimeError("ssh was started without its pipes")
-        feeder = threading.Thread(target=_feed, args=(proc.stdin, data), daemon=True)
-        drainer = threading.Thread(
-            target=_keep_tail, args=(proc.stderr, wrote), daemon=True
-        )
-        # A signal must interrupt this thread's read below, not be taken by
-        # one of the two started here.
-        with signals_kept_from_new_threads():
-            for thread in (feeder, drainer):
-                thread.start()
-                threads.append(thread)
+    with termination_interrupts("remote helper"):
         try:
-            line = _read_line(proc.stdout)
-            got_a_line = True
-            first = _FIRST_LINE.fullmatch(line)
-            if first is None or int(first.group(1)) != dest_helper.FORMAT:
-                raise _Garbled(line)
-            python = (int(first.group(2)), int(first.group(3)))
-            if python < dest_helper.MIN_PYTHON:
-                needed = dest_helper.MIN_PYTHON
-                raise HelperUnavailable(
-                    host,
-                    f"python3 there is {python[0]}.{python[1]}; "
-                    f"{needed[0]}.{needed[1]} or later is needed",
+            proc = subprocess.Popen(  # noqa: S603 — an argument list built here, no shell
+                list(command),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+        except OSError as e:
+            raise Unreachable(host, f"cannot start ssh: {e.strerror}") from e
+        try:
+            if proc.stdin is None or proc.stdout is None or proc.stderr is None:
+                raise RuntimeError("ssh was started without its pipes")
+            feeder = threading.Thread(
+                target=_feed, args=(proc.stdin, data), daemon=True
+            )
+            drainer = threading.Thread(
+                target=_keep_tail, args=(proc.stderr, wrote), daemon=True
+            )
+            # A signal must interrupt this thread's read below, not be taken by
+            # one of the two started here.
+            with signals_kept_from_new_threads():
+                for thread in (feeder, drainer):
+                    thread.start()
+                    threads.append(thread)
+            try:
+                line = _read_line(proc.stdout)
+                got_a_line = True
+                first = _FIRST_LINE.fullmatch(line)
+                if first is None or int(first.group(1)) != dest_helper.FORMAT:
+                    raise _Garbled(line)
+                python = (int(first.group(2)), int(first.group(3)))
+                if python < dest_helper.MIN_PYTHON:
+                    needed = dest_helper.MIN_PYTHON
+                    raise HelperUnavailable(
+                        host,
+                        f"python3 there is {python[0]}.{python[1]}; "
+                        f"{needed[0]}.{needed[1]} or later is needed",
+                    )
+                reply = read_reply(proc.stdout, item, max_items)
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=_EXIT_WAIT)
+                return reply
+            except _Garbled as garbled:
+                raise NotUnderstood(host, f'got "{_shown(garbled.args[0])}"') from None
+            except _Ended:
+                pass
+            # The output ended early. What ssh exits with says why: 255 is its
+            # own failure status, which the helper never uses.
+            try:
+                status: int | None = proc.wait(timeout=_EXIT_WAIT)
+            except subprocess.TimeoutExpired:
+                status = None
+            drainer.join(timeout=5)
+            said = _last_line(bytes(wrote))
+            if status == 255:
+                raise Unreachable(host, said or "exit status 255")
+            if not got_a_line:
+                ended = (
+                    "ssh did not exit" if status is None else f"exit status {status}"
                 )
-            reply = read_reply(proc.stdout, item, max_items)
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                proc.wait(timeout=_EXIT_WAIT)
-            return reply
-        except _Garbled as garbled:
-            raise NotUnderstood(host, f'got "{_shown(garbled.args[0])}"') from None
-        except _Ended:
-            pass
-        # The output ended early. What ssh exits with says why: 255 is its
-        # own failure status, which the helper never uses.
-        try:
-            status: int | None = proc.wait(timeout=_EXIT_WAIT)
-        except subprocess.TimeoutExpired:
-            status = None
-        drainer.join(timeout=5)
-        said = _last_line(bytes(wrote))
-        if status == 255:
-            raise Unreachable(host, said or "exit status 255")
-        if not got_a_line:
-            ended = "ssh did not exit" if status is None else f"exit status {status}"
-            raise HelperUnavailable(host, said or ended)
-        raise NotUnderstood(
-            host, "the reply ended early" + (f": {said}" if said else "")
-        )
-    finally:
-        _stop(proc)
-        for thread in threads:
-            thread.join(timeout=5)
-        streams = [proc.stdout, proc.stderr]
-        if not threads:
-            # The feeder, the first thread, closes ssh's input when it is
-            # done; with no thread started, that is still to do.
-            streams.append(proc.stdin)
-        for stream in streams:
-            if stream is not None:
-                with contextlib.suppress(OSError, ValueError):
-                    stream.close()
+                raise HelperUnavailable(host, said or ended)
+            raise NotUnderstood(
+                host, "the reply ended early" + (f": {said}" if said else "")
+            )
+        finally:
+            _stop(proc)
+            for thread in threads:
+                thread.join(timeout=5)
+            streams = [proc.stdout, proc.stderr]
+            if not threads:
+                # The feeder, the first thread, closes ssh's input when it is
+                # done; with no thread started, that is still to do.
+                streams.append(proc.stdin)
+            for stream in streams:
+                if stream is not None:
+                    with contextlib.suppress(OSError, ValueError):
+                        stream.close()

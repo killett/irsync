@@ -199,7 +199,7 @@ the owner to confirm or reverse.
   its terminal.
 - **Change 3, after the review of the branch: only the first signal
   interrupts.** The design assumed one signal. A terminal that is really
-  closed sends a foreground job SIGHUP twice, 200 to 400 µs apart (counted on
+  closed sends a foreground job SIGHUP twice, 150 to 400 µs apart (counted on
   a pty under an interactive bash, by the reviewer and again afterwards), and
   the second interrupt landed in the clean-up the first had started: with a
   second SIGHUP 0.5 s after the first, irsync exited at once and a stand-in
@@ -239,29 +239,73 @@ the owner to confirm or reverse.
 - **Found on the way, not changed: Ctrl-C twice.** SIGINT is not one of the
   signals this pass handles, and a second SIGINT during the clean-up stops
   it exactly as a second SIGHUP did (ran: 0.5 s apart, a stand-in that
-  ignores SIGTERM stayed, for rsync and for ssh). It is in `PROGRESS.md`'s
-  Open questions for the owner.
+  ignores SIGTERM stayed, for rsync and for ssh). So does a SIGHUP or a
+  SIGTERM that follows a Ctrl-C (the reviewer ran that). It is in
+  `PROGRESS.md`'s Open questions for the owner.
+- **Change 3, after the second review (2026-11-29): the signals are taken
+  over only around ssh.** `remote.call` built what it sends inside the block,
+  and the first build imports a dozen modules: an interrupt raised inside a
+  callback of the import system is ignored by Python, and since only the
+  first signal interrupts, the block then dropped every later one until
+  `call` returned (one signal in the first 12 ms had no effect in 4 of 600
+  runs). The bytes are now built first and the block is entered just before
+  ssh is started, as a `with` in the function, no longer as a decorator; 0
+  of 600 afterwards. This is the cost named above ("raised inside a
+  finalizer") made concrete, and smaller.
+- **Change 3, after the second review: the handlers and the mask are put
+  back in more cases.** What to put back is noted before each handler is
+  installed, and each is put back even if an interrupt is raised while the
+  other is (under stress the block's handlers had stayed installed in 446 of
+  1,170 interrupted entries; harmless then, since the interrupt was already
+  ending irsync). `signals_kept_from_new_threads` reads the mask first and
+  blocks inside its `try`: CPython runs a pending handler inside the very
+  call that changes the mask, and an interrupt raised there skipped the
+  restore. A test now has a caller that had blocked a signal itself; putting
+  back "unblocked" instead of the caller's own mask had passed every test.
+- **Measured, not changed: a signal while ssh or rsync is being started.**
+  This is the window named under change 3 as not closed. One signal at a
+  random moment in the first 12 ms of a `remote.call` left the stand-in
+  running in 13 of 600 runs, each time with the interrupt raised inside
+  `subprocess.Popen`, after the child existed and before `call` held it. For
+  rsync the handlers are installed after the start, so a signal there takes
+  the default action, with the same result, as in 0.3.0. The window is about
+  a quarter of a millisecond per start. A helper's ssh left this way has
+  been sent no whole request and does nothing; an rsync left this way runs
+  on. Holding the signals while the child is started, and raising a held one
+  once the clean-up is in place, would close it; it is in `PROGRESS.md`'s
+  Open questions.
 
-## Verified after implementation (2026-11-28)
+## Verified after implementation (2026-11-28 and 2026-11-29)
 
 On the branch as it stands (Linux, rsync 3.5.2, Python 3.13; every "remote"
 is this machine behind a stand-in ssh):
 
-- The suite: 864 passed, 4 skipped, with coverage of 95% (`interrupts.py`,
+- The suite: 872 passed, 4 skipped, with coverage of 95% (`interrupts.py`,
   `paths.py` and `destination.py` at 100%). One of the skips comes and goes
   with the clock (two files created within one tick of the birth-time
   clock), so some runs report one more passed and one fewer skipped.
-- With Python 3.9.23 as the remote's `python3`: 864 passed, 4 skipped.
+- With Python 3.9.23 as the remote's `python3`: 872 passed, 4 skipped.
+- With SIGHUP ignored by the shell that runs them, the three files of signal
+  tests pass (105 tests).
 - A review of the whole branch by a reviewer who did not write it found no
   Critical problem, one Important and five Minor; see "Amended while
   implementing" for what each led to. The reviewer ran about 17,900
   spellings of an endpoint through rsync 3.5.2 and found none on which
   `rsync_userhost`, `check_remote` and `_why_no_helper` disagreed with it.
+  Its second pass, over the fixes, found the Important problem closed (a
+  real hangup under load left the stand-in rsync in 0 of 300 runs, against
+  10 of 300 before; two signals 100 µs apart, in five pairings, 0 of 850)
+  and six more Minor ones, all dealt with since (four in the code and its
+  tests, two in the documents); it judged the branch ready to merge.
 - A terminal that is really closed (a pty under an interactive bash, the
-  job in the foreground, the master closed; the reviewer's script): the
-  stand-in outlived irsync in 0 of 80 runs for rsync and 0 of 80 for ssh,
-  and with every CPU busy in 0 of 150 for each, where the commit before the
-  review's fixes gave 2 of 150 for rsync in the same conditions.
+  job in the foreground, the master closed; the reviewer's script), run
+  again on the final tree with every CPU busy: the stand-in outlived irsync
+  in 0 of 150 runs for rsync and 0 of 150 for ssh, where the commit before
+  the first review's fixes gave 2 of 150 for rsync in the same conditions.
+- Two signals 100 µs apart on the final tree: SIGHUP then SIGTERM inside
+  `remote.call`, 0 of 200 runs left irsync waiting and 0 of 200 left the
+  stand-in (before the fixes: 10 and 92); SIGHUP twice inside
+  `run_real_sync`, 0 of 100.
 - The comparison with the real rsync, as extended in change 4, passes
   against rsync 3.5.2 and, with it first on `PATH`, against conda-forge's
   3.4.1, which still hands ssh a host beginning with `-`.
@@ -273,11 +317,14 @@ is this machine behind a stand-in ssh):
   `_why_no_helper`): 25 of 25. With the ignored-SIGHUP rule removed the
   interrupt at first ended the whole pytest run instead of failing a test;
   the test now catches it and fails by itself. That run was on the tree
-  before the review's fixes. On the final tree all of them were removed
-  again, with six more: the bytes sent to ssh, and five for what the review
-  led to (only the first signal interrupts, the signals kept from new
+  before the reviews' fixes. On the final tree all of them were removed
+  again, with ten more: the bytes sent to ssh; five for what the first
+  review led to (only the first signal interrupts, the signals kept from new
   threads, the caller's mask put back, ssh's input closed when no thread was
-  started, nothing installed off the main thread): 31 of 31.
+  started, nothing installed off the main thread); and four for the second
+  (the caller's own mask restored and not merely unblocked, the signals
+  blocked inside the `try`, what to put back noted before the install, what
+  is sent built before the signals are taken over): 35 of 35.
 - Whole runs on scratch folders, with a stand-in rsync that waits during the
   real transfer: after SIGHUP, and after SIGTERM, irsync and the stand-in
   were both gone and no snapshot had been written; under `nohup`, SIGHUP

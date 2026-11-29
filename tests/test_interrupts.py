@@ -99,25 +99,60 @@ class TestTerminationInterrupts:
 
         assert [signal.getsignal(s) for s in _BOTH] == [_own_handler, _own_handler]
 
-    def test_an_interrupt_while_installing_leaves_no_handler_behind(self, monkeypatch):
-        # Behavior: if an interrupt arrives between the two installs, the
-        # handler already installed is taken out again.
-        # Bug caught: installing before the try leaves SIGTERM's handler in
-        # place for the rest of the process when the block is never entered.
-        # Expected values: the test's own SIGTERM handler, by identity.
+    @pytest.mark.parametrize("signum", _BOTH)
+    @pytest.mark.parametrize("installed", [False, True], ids=["before", "after"])
+    def test_an_interrupt_while_installing_leaves_no_handler_behind(
+        self, monkeypatch, signum, installed
+    ):
+        # Behavior: if an interrupt is raised while the handlers are being
+        # installed, just before or just after either one is in place, both
+        # signals end with the handlers they had.
+        # Bug caught: installing before the try, or noting a handler for
+        # putting back only after it is installed, leaves this module's
+        # handler in place for the rest of the process when the block is
+        # never entered (446 of 1,170 interrupted entries under stress,
+        # 2026-11-29).
+        # Expected values: the test's own handlers, by identity.
         real = signal.signal
 
-        def interrupted_on_sighup(signum, handler):
-            if signum == signal.SIGHUP and handler is not _own_handler:
+        def interrupted(s, handler):
+            ours = s == signum and handler is not _own_handler
+            if ours and not installed:
                 raise KeyboardInterrupt
-            return real(signum, handler)
+            result = real(s, handler)
+            if ours:
+                raise KeyboardInterrupt
+            return result
 
-        monkeypatch.setattr(interrupts.signal, "signal", interrupted_on_sighup)
+        monkeypatch.setattr(interrupts.signal, "signal", interrupted)
         with pytest.raises(KeyboardInterrupt), termination_interrupts("job"):
             pytest.fail("the block was entered")
         monkeypatch.undo()
 
-        assert signal.getsignal(signal.SIGTERM) is _own_handler
+        assert [signal.getsignal(s) for s in _BOTH] == [_own_handler, _own_handler]
+
+    @pytest.mark.parametrize("signum", _BOTH)
+    def test_an_interrupt_while_putting_one_handler_back_still_puts_back_the_other(
+        self, monkeypatch, signum
+    ):
+        # Behavior: if an interrupt is raised as one signal's handler is put
+        # back, the other signal's is put back all the same.
+        # Bug caught: a loop over the two that the interrupt leaves half
+        # done keeps this module's handler installed for one of them.
+        # Expected values: the test's own handlers, by identity.
+        real = signal.signal
+
+        def interrupted(s, handler):
+            result = real(s, handler)
+            if s == signum and handler is _own_handler:
+                raise KeyboardInterrupt
+            return result
+
+        with pytest.raises(KeyboardInterrupt), termination_interrupts("job"):
+            monkeypatch.setattr(interrupts.signal, "signal", interrupted)
+        monkeypatch.undo()
+
+        assert [signal.getsignal(s) for s in _BOTH] == [_own_handler, _own_handler]
 
     def test_off_the_main_thread_the_block_runs_and_installs_nothing(self):
         # Behavior: on another thread the block runs with the handlers
@@ -174,3 +209,58 @@ class TestSignalsKeptFromNewThreads:
             "inside": wanted,
             "outside": set(),
         }
+
+    def test_a_signal_the_caller_had_blocked_stays_blocked(self):
+        # Behavior: leaving the block puts back the caller's own mask.
+        # Bug caught: unblocking the three signals on the way out, instead
+        # of restoring what was there, would unblock one the caller had
+        # blocked for reasons of its own.
+        # Expected values: a thread that blocked SIGHUP beforehand still
+        # blocks SIGHUP, and only that, afterwards.
+        wanted = {signal.SIGTERM, signal.SIGHUP, signal.SIGINT}
+        got: list[set[int | signal.Signals]] = []
+
+        def worker() -> None:
+            signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGHUP])
+            with signals_kept_from_new_threads():
+                pass
+            got.append(signal.pthread_sigmask(signal.SIG_BLOCK, []) & wanted)
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        thread.join(timeout=30)
+
+        assert got == [{signal.SIGHUP}]
+
+    def test_an_interrupt_as_the_signals_are_blocked_leaves_the_mask_as_it_was(
+        self, monkeypatch
+    ):
+        # Behavior: if an interrupt is raised inside the call that blocks
+        # the signals, the caller's mask is put back all the same.
+        # Bug caught: CPython changes the mask and then runs a pending
+        # handler inside that same call; blocking before the try, an
+        # interrupt raised there skips the restore and leaves the main
+        # thread with all three blocked (reproduced by injection,
+        # 2026-11-29).
+        # Expected values: the mask from before, read after the block.
+        real = signal.pthread_sigmask
+
+        def interrupted_once_blocked(how, mask):
+            result = real(how, mask)
+            if how == signal.SIG_BLOCK and mask:
+                raise KeyboardInterrupt
+            return result
+
+        before = real(signal.SIG_BLOCK, [])
+        monkeypatch.setattr(
+            interrupts.signal, "pthread_sigmask", interrupted_once_blocked
+        )
+        try:
+            with pytest.raises(KeyboardInterrupt), signals_kept_from_new_threads():
+                pytest.fail("the block was entered")
+        finally:
+            monkeypatch.undo()
+            after = real(signal.SIG_BLOCK, [])
+            real(signal.SIG_SETMASK, before)  # whatever happened, for later tests
+
+        assert after == before

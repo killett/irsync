@@ -507,6 +507,37 @@ class TestCall:
         assert excinfo.value is error
         assert started == []
 
+    def test_what_is_sent_is_built_before_the_signals_are_taken_over(self, monkeypatch):
+        # Behavior: while call builds what it sends, SIGTERM and SIGHUP
+        # still have the handlers from before; call's own are in place
+        # only around ssh.
+        # Bug caught: the first build imports a dozen modules. With call's
+        # handlers already installed, an interrupt raised inside the import
+        # machinery is ignored by Python, and since only the first signal
+        # interrupts, every later one is then dropped until call returns:
+        # one SIGTERM in the first 12 ms had no effect in 4 of 600 runs
+        # (2026-11-29). Nothing is running yet at that point, so the
+        # default action, or whatever handler was there, is the right one.
+        # Expected values: the test's own handler, by identity, for both.
+        both = (signal.SIGTERM, signal.SIGHUP)
+        seen: list[list[object]] = []
+        real = remote.helper_source
+
+        def recording() -> bytes:
+            seen.append([signal.getsignal(signum) for signum in both])
+            return real()
+
+        monkeypatch.setattr(remote, "helper_source", recording)
+        before = {signum: signal.signal(signum, _test_handler) for signum in both}
+        try:
+            reply = remote.call(_says("irsync-helper 1 3.11", "ok"), _HELLO, host="nas")
+        finally:
+            for signum, handler in before.items():
+                signal.signal(signum, handler)
+
+        assert reply == Reply((), b"ok", 0)
+        assert seen == [[_test_handler, _test_handler]]
+
     def test_ssh_is_ended_when_call_fails_right_after_starting_it(
         self, tmp_path, monkeypatch, started
     ):
