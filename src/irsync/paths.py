@@ -119,11 +119,12 @@ def check_remote(spec: str | Path) -> None:
                 "name must not begin with '-', which ssh would read as an option."
             )
     if as_rsync_reads is None:
+        as_local = f"./{text}"
         raise ValueError(
             f"Refusing the endpoint {text!r}: irsync would take it for a "
             "remote one, but rsync reads it as a local path, because of the "
             "'[' before its first colon. For a local folder of that name, "
-            f"write './{text}'."
+            f"write {as_local!r}."
         )
 
 

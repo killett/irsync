@@ -289,6 +289,11 @@ the destination, and irsync would exit 0 and call it a successful backup.
   you also pass `--allow-massive-delete`. A remote that cannot be reached, or
   whose login shell prints text before the helper answers, is refused too;
   rsync does not work there either.
+- **The terminal closes, or irsync is told to stop.** A termination signal
+  (SIGTERM) or, since 0.3.1, a hangup (SIGHUP, which a closed terminal sends)
+  also stops the rsync, or the helper's ssh, that irsync started, and no
+  snapshot is recorded. Before 0.3.1 a closed terminal ended irsync and left
+  them running. To let a run outlive its terminal, start it with `nohup`.
 - **`--dry-run` changes nothing.** Honored on both the normal (snapshot)
   path and `--no-snapshot`: irsync shows what rsync would do and exits 0
   without touching the destination or persisting a snapshot, on either

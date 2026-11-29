@@ -1,7 +1,10 @@
 # Design: the 0.3.1 hardening pass
 
 Date: 2026-11-28
-Status: approved by the owner (2026-11-28); bounded work, no plan document
+Status: approved by the owner (2026-11-28) and implemented the same day on
+branch `hardening-0.3.1`; bounded work, no plan document. Not merged and not
+released: see "Verified after implementation" and "Amended while
+implementing" at the end.
 
 ## What this is
 
@@ -188,3 +191,50 @@ the owner to confirm or reverse.
   cause. A first backup to a bracketed host still runs without the helper,
   as before: with no baseline there is nothing to look at or replay, so the
   helper is never asked (seen on scratch folders, 2026-11-28).
+- **Change 4: the refusal shows the endpoint through `repr`, both times.**
+  The `./NAME` it suggests was first put in the message as typed, so an ESC
+  typed in an endpoint reached the terminal; a test now holds the escaping.
+- **A README line that the design did not ask for.** The Safety section says
+  what a hangup or SIGTERM does to a run, and that `nohup` lets a run outlive
+  its terminal.
+
+## Verified after implementation (2026-11-28)
+
+On the branch as it stands (Linux, rsync 3.5.2, Python 3.13; every "remote"
+is this machine behind a stand-in ssh):
+
+- The suite: 852 passed, 3 skipped, with coverage of 95% (`interrupts.py`,
+  `paths.py` and `destination.py` at 100%). One of the skips comes and goes
+  with the clock (two files created within one tick of the birth-time
+  clock), so some runs report one test fewer passed and one more skipped.
+- With Python 3.9.23 as the remote's `python3`: 850 passed, 4 skipped (run
+  before the last two tests were added).
+- The comparison with the real rsync, as extended in change 4, passes
+  against rsync 3.5.2 and, with it first on `PATH`, against conda-forge's
+  3.4.1, which still hands ssh a host beginning with `-`.
+- Each guard, removed in turn on a copy of the tree with the whole suite run
+  against the copy, made a test fail: the twelve of the replay-over-ssh
+  design, the seven added while implementing it, and six of this pass (the
+  mode `0700`, SIGHUP as an interrupt, SIGTERM as an interrupt, the ignored
+  SIGHUP, the local-path refusal in `check_remote`, and the same reading in
+  `_why_no_helper`): 25 of 25. With the ignored-SIGHUP rule removed the
+  interrupt at first ended the whole pytest run instead of failing a test;
+  the test now catches it and fails by itself.
+- Whole runs on scratch folders, with a stand-in rsync that waits during the
+  real transfer: after SIGHUP, and after SIGTERM, irsync and the stand-in
+  were both gone and no snapshot had been written; under `nohup`, SIGHUP
+  stopped neither. Before the change SIGHUP left the stand-in rsync running
+  (the new test, before the fix).
+- Whole runs on scratch folders through a stand-in ssh: with a rename to
+  replay, `[u@host]:/path` was refused with exit status 2, the bracketed-host
+  reason and `--no-remote-helper` named, no ssh started and the backup
+  untouched; with `--no-remote-helper` rsync alone ran, handing ssh `-l u
+  host`; `a[b:/x` was refused with exit status 2 and nothing was created in
+  the working directory, where before rsync ran and failed with its own
+  status 11.
+
+Not verified, because nothing here can run it: everything the
+replay-over-ssh design lists as not verified (a real ssh server, macOS, a
+key restricted by `rrsync`); a terminal that is really closed, as opposed to
+SIGHUP sent with `kill`; and CI, which first runs these changes on a push to
+`main` or a pull request.

@@ -630,7 +630,11 @@ class TestCall:
         before = signal.signal(signal.SIGHUP, signal.SIG_IGN)
         try:
             killer.start()
-            reply = remote.call(answers_once_signalled, _HELLO, host="nas")
+            try:
+                reply = remote.call(answers_once_signalled, _HELLO, host="nas")
+            except KeyboardInterrupt:
+                # Caught here so that it fails this test, not the whole run.
+                pytest.fail("a hangup interrupted call although SIGHUP was ignored")
             assert reply == Reply((), b"ok", 0)
             assert signal.getsignal(signal.SIGHUP) is signal.SIG_IGN
         finally:

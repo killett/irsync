@@ -342,6 +342,19 @@ class TestCheckRemote:
         assert f"'./{spec}'" in str(excinfo.value)
         assert not is_rsync_remote(f"./{spec}")
 
+    def test_the_local_path_refusal_shows_no_control_character(self):
+        # Behavior: the refusal shows the endpoint, both times, with a
+        # control character escaped.
+        # Bug caught: the suggested "./NAME" put in the message as it is
+        # would write an ESC typed in the endpoint to the terminal.
+        # Expected values: Python's repr of each, by hand: ESC as \x1b.
+        with pytest.raises(ValueError, match="reads it as a local path") as excinfo:
+            check_remote("a[\x1b[31m:/x")
+
+        assert "\x1b" not in str(excinfo.value)
+        assert "'a[\\x1b[31m:/x'" in str(excinfo.value)
+        assert "'./a[\\x1b[31m:/x'" in str(excinfo.value)
+
     def test_the_rule_agrees_with_the_real_rsync(self, tmp_path, monkeypatch):
         # Behavior: for every spelling in _SPELLINGS_FOR_RSYNC, check_remote
         # refuses exactly when the real rsync reads a user or machine
