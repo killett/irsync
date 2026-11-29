@@ -1,8 +1,8 @@
 # Design: replay moves on a remote backup over ssh
 
 Date: 2026-11-28
-Status: implemented on the branch `replay-over-ssh` (plan:
-`docs/superpowers/plans/2026-11-28-replay-over-ssh.md`); not merged or
+Status: implemented and merged into local `main` on 2026-11-28 (plan:
+`docs/superpowers/plans/2026-11-28-replay-over-ssh.md`); not pushed or
 released yet. Approved by the owner on 2026-11-28 ("approved"), and amended
 the same day with what writing the plan turned up; each change is listed
 under "Amended while planning" at the end.
