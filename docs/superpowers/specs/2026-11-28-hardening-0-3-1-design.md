@@ -1,0 +1,157 @@
+# Design: the 0.3.1 hardening pass
+
+Date: 2026-11-28
+Status: approved by the owner (2026-11-28); bounded work, no plan document
+
+## What this is
+
+Seven of the eleven Minor findings that the security review and the final
+review of the replay over ssh left (2026-11-28), plus the pixi environment's
+rsync. The owner chose the scope and, on approving this design, the two
+choices marked "owner's choice" below. Each change is made test first. The
+findings keep the numbers they had in `PROGRESS.md`'s Open questions, where
+numbers 3, 4, 10 and 11 remain. In the reviews' own numbering, finding 1 is
+security 5-1 and the final re-review's N2, finding 2 is 5-2, finding 5 is 6-4
+and the re-review's window, finding 7 is N1 and finding 8 is N3.
+
+Two things must stay true throughout: `dest_helper.py` runs on Python 3.9,
+and each of the twelve guards listed in "Verified after implementation" of
+the [replay-over-ssh design](2026-11-28-replay-over-ssh-design.md) still
+fails a test when removed.
+
+## The changes, in the order they are made
+
+### 1. The pixi environment's rsync moves to 3.5.x
+
+`pixi.toml` pins `rsync >=3.4.1,<4` and the lock file holds conda-forge's
+3.4.1, which lacks the May 2026 security patches and still hands ssh a host
+beginning with `-`. CI's Ubuntu images run patched builds that refuse such a
+host themselves, and that difference failed the first CI run of 0.3.0.
+
+The pin becomes `>=3.5,<4`. conda-forge has 3.5.2 for all four platforms
+(checked 2026-11-28); the workspace's 7-day cooldown decides which build the
+lock takes. The whole suite is run against it before anything else changes,
+so that every later change is tested against the rsync CI has. A test that
+fails because of an assumption about 3.4.1 is corrected; a difference in what
+irsync itself does with the newer rsync is reported, not papered over.
+`pixi exec --spec "rsync=3.4.1" rsync` still supplies the old one for a
+comparison.
+
+### 2. A parent folder the helper creates is `0700` (finding 9)
+
+`dest_helper._step` makes the missing parent directories of a move's new
+path with `os.mkdir`'s default mode, so the remote's umask decides: a file
+moved into a new directory that is `0700` on the source sits, on the backup,
+in one of mode `0755` (umask 022) until rsync sets the mode, and for good if
+rsync then fails or the run is stopped, until the next successful run. On a
+backup others can read that shows a name the source hides.
+
+The helper passes `0o700`. rsync runs with `-a` and sets the directory's real
+mode afterwards.
+
+Tests: with the umask cleared, every directory a step creates has mode
+`0700` exactly; and end to end, a file moved into a new directory whose
+source mode is `0750` ends, after a real run, in a backup directory of mode
+`0750` with the file's inode kept (so the helper did create the directory and
+rsync did correct it).
+
+### 3. `remote.call` starts ssh last, and SIGHUP ends a child as SIGTERM does (findings 5 and 6)
+
+**Finding 5.** `call` starts ssh, then builds the bytes to send
+(`program() + request`) and the two threads, and only then enters the `try`
+whose `finally` stops ssh. If reading the helper's source raises, or an
+interrupt arrives while the bytes are built, ssh is left running. The bytes
+are now built before ssh is started, and everything after the start is
+inside that `try`.
+
+Not closed: an interrupt delivered while `subprocess.Popen` itself runs, or
+in the instructions between its return and the `try`. Closing it means
+holding signals back across the start, and a blocked signal mask is inherited
+by ssh, which could then not be ended by SIGTERM.
+
+**Finding 6 (owner's choice: handle it).** SIGHUP, which a closed terminal
+sends, ends irsync by Python's default action without running any `finally`.
+The helper's ssh is in a session of its own, never gets the signal, and is
+left behind (ran, 2026-11-28); rsync in a real run is started the same way
+(AD-16) and is believed to be left the same way.
+
+While `remote.call` and `run_real_sync` run, SIGHUP now does what SIGTERM
+does: it raises `KeyboardInterrupt`, so the child's process group is ended
+before irsync exits. If SIGHUP is ignored when the function is entered, as
+under `nohup`, it stays ignored: installing a handler there would undo what
+the user asked for. The handlers are installed and put back by one context
+manager in a new module, `irsync/interrupts.py`, which replaces the two
+copies of the SIGTERM code. As before, nothing is installed off the main
+thread.
+
+What this changes for the owner: closing the terminal during a real run
+stops rsync, where it used to leave rsync running with no irsync to record
+the snapshot. `nohup irsync ...` and a cron run are not affected.
+
+Tests: `call` starts no ssh when the helper's source cannot be read, and none
+when an interrupt arrives while the bytes are built; SIGHUP sent to a process
+inside `call` ends the stand-in ssh, and inside `run_real_sync` ends the
+stand-in rsync; with SIGHUP ignored beforehand, a SIGHUP during `call` does
+not interrupt it and the reply is returned; the handler that was there before
+is back afterwards.
+
+### 4. The helper's ssh is given the host rsync reads (findings 1 and 2)
+
+**Finding 1.** `destination._why_no_helper` takes a host to be in brackets
+when the text after the last `@` before the first colon begins with `[`. For
+`[a@b]:/x` and `u@[a@b]:/x` that text is `b]`, so the rule does not fire:
+rsync hands ssh `-l a b` (or `-l u@a b`) while the helper's ssh is given
+`[a@b]` (or `u@[a@b]`), another user and host. The run is then refused as
+unreachable where rsync alone works, or the helper looks and renames on a
+machine rsync does not write to. Reproduced on 0.3.0's code on 2026-11-28.
+
+The rule now reads the endpoint as rsync does, with the patterns
+`paths._rsync_userhost` already has: a host that rsync takes out of brackets
+gets the existing refusal ("a host in brackets is not served by the helper
+yet"), which names `--no-remote-helper`.
+
+**Finding 2 (owner's choice: refuse).** An endpoint with a stray `[`, such as
+`a[b:/x` or `[a]@host:/x`, is read by rsync as a local path below the current
+directory and by irsync (`REMOTE_RSYNC_RE`) as remote. irsync then treats the
+destination as remote (no first-backup check, the helper asked on some
+machine) while rsync copies into a local folder.
+
+`check_remote` now refuses, with exit status 2, any endpoint that irsync
+takes for remote and rsync reads as a local path, as source or as
+destination, with or without the helper. The message says to write `./NAME`
+if a local folder is meant. The refusal for a user or host beginning with `-`
+is checked first and keeps its own message.
+
+Tests: the two bracketed spellings with `@` are refused before any connection
+with the bracketed-host reason, while `u@host:/x` is still served; each
+stray-`[` spelling is refused with the local-path message, through
+`check_remote` and through the command line; and the comparison with the
+real rsync is extended so that the local-path refusal is given exactly when
+the real rsync starts no ssh and does not turn the host away itself.
+
+### 5. A test for the escaped path, and one sentence corrected (findings 7 and 8)
+
+**Finding 7.** No test holds the escaping of the path in the "replay failed"
+refusal: `backup._failed_at` calls `display_name`, and a mutant that drops
+the call survives. A unit test of `_failed_at` with an ESC and a newline in
+both paths closes it; it is checked by removing each `display_name` call in
+turn and seeing the test fail.
+
+**Finding 8.** "On Linux the kernel refuses" (README, the AD-40 line of
+`PROGRESS.md`, and the architecture document) is broader than the code: on
+Linux too the helper looks first when libc has no `renameat2` or the
+filesystem lacks the flag. The three texts are made to say what section 40 of
+the architecture document already says exactly.
+
+## Not in this pass
+
+Findings 3 (wildcards in a remote root), 4 (a remote that says nothing), 10
+(bytes that are not UTF-8 in rsync's standard error, and rsync's standard
+error reaching the terminal unescaped) and 11 (a newline in a remote root)
+stay in `PROGRESS.md`'s Open questions. The pager's `less` (AD-17), also in a
+session of its own, is not looked at here.
+
+## Release
+
+A version bump, a push and the release as 0.3.1 per `RELEASING.md` happen
+only when the owner says so.
