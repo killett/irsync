@@ -29,7 +29,7 @@ import re
 import signal
 import subprocess  # noqa: S404 — starting ssh is the point of this module
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
@@ -311,6 +311,53 @@ def _stop(proc: subprocess.Popen[bytes]) -> None:
             proc.wait(timeout=2)
 
 
+def _sigterm_to_keyboardinterrupt(_signum: int, _frame: object) -> None:
+    """Turn SIGTERM into an interrupt, so that clean-up code runs.
+
+    Raises:
+        KeyboardInterrupt: Always.
+    """
+    raise KeyboardInterrupt("remote helper interrupted by SIGTERM")
+
+
+def _sigterm_interrupts[**P, R](func: Callable[P, R]) -> Callable[P, R]:
+    """Make SIGTERM raise KeyboardInterrupt while ``func`` runs.
+
+    Python's default SIGTERM action ends the process without running any
+    ``finally``, so ssh, in a session of its own, would be left behind.
+    The same few lines as in :func:`irsync.rsync_runner.run_real_sync`
+    (AD-16): the handler is installed only on the main thread, the only
+    one ``signal.signal`` works on, and the previous one is put back
+    however ``func`` is left.
+
+    Args:
+        func: The function to run with the handler installed.
+
+    Returns:
+        ``func``, wrapped.
+    """
+
+    @functools.wraps(func)
+    def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+        installed = False
+        previous = None
+        if threading.current_thread() is threading.main_thread():
+            try:
+                previous = signal.signal(signal.SIGTERM, _sigterm_to_keyboardinterrupt)
+                installed = True
+            except (ValueError, OSError):
+                installed = False
+        try:
+            return func(*args, **kwargs)
+        finally:
+            if installed:
+                with contextlib.suppress(Exception):
+                    signal.signal(signal.SIGTERM, previous)
+
+    return wrapper
+
+
+@_sigterm_interrupts
 def call(
     command: Sequence[str],
     request: bytes,
@@ -323,7 +370,8 @@ def call(
 
     ssh is started in its own session, as rsync is (AD-16), and is ended
     with everything it started whenever this function is left, however it
-    is left. A process in its own session has no terminal, so ssh cannot
+    is left, SIGTERM included: while this function runs, SIGTERM raises
+    KeyboardInterrupt. A process in its own session has no terminal, so ssh cannot
     ask for a passphrase or password there; rsync's ssh in a real run is in
     the same position.
 

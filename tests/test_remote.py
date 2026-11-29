@@ -1,9 +1,15 @@
 """irsync.remote: the ssh command, the reply grammar, and what a broken remote gets."""
 
+import contextlib
 import io
 import os
+import signal
+import subprocess
 import sys
+import threading
 import time
+from collections.abc import Callable
+from pathlib import Path
 
 import pytest
 
@@ -38,6 +44,55 @@ def _says(*lines: str, status: int = 0, stderr: str = "") -> list[str]:
         f"sys.stderr.write({stderr!r})\n"
         f"sys.exit({status})\n"
     )
+
+
+def _waits(pidfile: Path) -> list[str]:
+    """Return a stand-in ssh that writes its pid to ``pidfile``, then waits a minute."""
+    return _fake(
+        "import os, time\n"
+        f"with open({f'{pidfile}.tmp'!r}, 'w') as f:\n"
+        "    f.write(str(os.getpid()))\n"
+        f"os.replace({f'{pidfile}.tmp'!r}, {str(pidfile)!r})\n"
+        "time.sleep(60)\n"
+    )
+
+
+def _pid_when_up(pidfile: Path, within: float = 10.0) -> int:
+    """Return the pid ``pidfile`` holds once it exists; fail after ``within`` s."""
+    deadline = time.monotonic() + within
+    while not pidfile.exists():
+        if time.monotonic() > deadline:
+            raise AssertionError("the stand-in ssh never started")
+        time.sleep(0.02)
+    return int(pidfile.read_text())
+
+
+def _alive(pid: int) -> bool:
+    """Tell whether ``pid`` is a running process (a zombie counts as gone)."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    with contextlib.suppress(OSError):
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        return stat.rsplit(")", 1)[1].split()[0] != "Z"
+    return True
+
+
+def _end_group(pidfile: Path) -> None:
+    """Kill the stand-in's process group, if it ever started; for clean-up only."""
+    if pidfile.exists():
+        with contextlib.suppress(OSError, ValueError):
+            os.killpg(int(pidfile.read_text()), signal.SIGKILL)
+
+
+class _Terminated(Exception):
+    """Raised by the test's own SIGTERM handler, if that handler is ever called."""
+
+
+def _test_sigterm_handler(_signum: int, _frame: object) -> None:
+    """Stand for a SIGTERM handler installed before ``call``."""
+    raise _Terminated
 
 
 class TestHelperCommand:
@@ -443,3 +498,121 @@ class TestCall:
         assert time.monotonic() - started < 10
         with pytest.raises(ProcessLookupError):
             os.kill(int(pidfile.read_text()), 0)
+
+    def test_sigterm_to_irsync_ends_the_helpers_ssh(self, tmp_path):
+        # Behavior: irsync is sent SIGTERM while call waits on the helper's
+        # ssh; once irsync has exited, that ssh is gone too (AD-16, design
+        # section 3), as it is for rsync.
+        # Bug caught: Python's default SIGTERM action ends irsync without
+        # running call's finally, and ssh, in a session of its own, never
+        # gets the signal: it stays for as long as the remote keeps the
+        # connection (security review 6-1).
+        # Expected values: the stand-in would wait 60 s by itself; it must
+        # be gone within 5 s of irsync's exit.
+        pidfile = tmp_path / "pid"
+        src = str(Path(remote.__file__).parents[1])
+        script = (
+            "import sys\n"
+            f"sys.path.insert(0, {src!r})\n"
+            "from irsync import remote\n"
+            f"remote.call({_waits(pidfile)!r}, remote.encode_request('hello', b'/b'),"
+            " host='nas')\n"
+        )
+        irsync = subprocess.Popen([sys.executable, "-I", "-c", script])
+        try:
+            pid = _pid_when_up(pidfile)
+            irsync.send_signal(signal.SIGTERM)
+            irsync.wait(timeout=20)
+            deadline = time.monotonic() + 5
+            while _alive(pid) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert not _alive(pid), "the helper's ssh outlived irsync"
+        finally:
+            irsync.kill()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                irsync.wait(timeout=5)
+            _end_group(pidfile)
+
+    def test_sigterm_during_call_interrupts_and_the_handler_is_put_back(self, tmp_path):
+        # Behavior: while call runs, SIGTERM raises KeyboardInterrupt out of
+        # it (so its finally ends ssh); afterwards the handler that was
+        # there before is in place again.
+        # Bug caught: no handler of call's own (the signal goes to the old
+        # handler, _Terminated); or call's handler left installed, so a
+        # later SIGTERM, outside any clean-up, is turned into an interrupt
+        # irsync does not expect.
+        # Expected values: KeyboardInterrupt, then the test's own handler.
+        pidfile = tmp_path / "pid"
+
+        def terminate_when_up() -> None:
+            with contextlib.suppress(AssertionError):
+                _pid_when_up(pidfile)
+                os.kill(os.getpid(), signal.SIGTERM)
+
+        killer = threading.Thread(target=terminate_when_up, daemon=True)
+        before = signal.signal(signal.SIGTERM, _test_sigterm_handler)
+        try:
+            killer.start()
+            with pytest.raises(KeyboardInterrupt):
+                remote.call(_waits(pidfile), _HELLO, host="nas")
+            assert signal.getsignal(signal.SIGTERM) is _test_sigterm_handler
+        finally:
+            signal.signal(signal.SIGTERM, before)
+            killer.join(timeout=15)
+            _end_group(pidfile)
+
+    @pytest.mark.parametrize(
+        ("make", "outcome"),
+        [
+            (lambda _: _says("irsync-helper 1 3.11", "ok"), None),
+            (lambda tmp: [str(tmp / "no-ssh"), "nas"], Unreachable),
+            (lambda _: _says(status=127), HelperUnavailable),
+            (lambda _: _says("Welcome"), NotUnderstood),
+        ],
+        ids=["reply", "unreachable", "helper unavailable", "not understood"],
+    )
+    def test_the_previous_sigterm_handler_is_back_however_call_ends(
+        self,
+        tmp_path: Path,
+        make: Callable[[Path], list[str]],
+        outcome: type[Exception] | None,
+    ) -> None:
+        # Behavior: on a reply and on each of call's three exceptions, the
+        # SIGTERM handler that was there before call is there after it.
+        # Bug caught: restoring only on the way out of the main try, so the
+        # ssh that cannot be started (raised before it) leaves call's
+        # handler installed; or restoring on success only.
+        # Expected values: the test's own handler, by identity.
+        before = signal.signal(signal.SIGTERM, _test_sigterm_handler)
+        try:
+            if outcome is None:
+                assert remote.call(make(tmp_path), _HELLO, host="nas").final == b"ok"
+            else:
+                with pytest.raises(outcome):
+                    remote.call(make(tmp_path), _HELLO, host="nas")
+            assert signal.getsignal(signal.SIGTERM) is _test_sigterm_handler
+        finally:
+            signal.signal(signal.SIGTERM, before)
+
+    def test_call_works_off_the_main_thread(self):
+        # Behavior: call made from a thread other than the main one still
+        # returns the reply, with the SIGTERM handler left alone.
+        # Bug caught: signal.signal raises ValueError off the main thread;
+        # installing the handler unconditionally would make every call from
+        # a worker thread fail before ssh is started.
+        # Expected values: the reply the stand-in sends, Reply((), b"ok", 0).
+        got: list[object] = []
+
+        def worker() -> None:
+            try:
+                got.append(
+                    remote.call(_says("irsync-helper 1 3.11", "ok"), _HELLO, host="nas")
+                )
+            except Exception as e:  # noqa: BLE001 — reported by the assertion
+                got.append(e)
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        thread.join(timeout=30)
+
+        assert got == [Reply((), b"ok", 0)]
