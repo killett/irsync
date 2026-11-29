@@ -29,7 +29,7 @@ import re
 import signal
 import subprocess  # noqa: S404 — starting ssh is the point of this module
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
@@ -37,6 +37,7 @@ from typing import IO
 
 from irsync import dest_helper
 from irsync.display import display_name
+from irsync.interrupts import termination_interrupts
 from irsync.ssh import ssh_program
 
 LOADER = "import sys;exec(sys.stdin.buffer.read(int(sys.stdin.buffer.readline())))"
@@ -311,53 +312,7 @@ def _stop(proc: subprocess.Popen[bytes]) -> None:
             proc.wait(timeout=2)
 
 
-def _sigterm_to_keyboardinterrupt(_signum: int, _frame: object) -> None:
-    """Turn SIGTERM into an interrupt, so that clean-up code runs.
-
-    Raises:
-        KeyboardInterrupt: Always.
-    """
-    raise KeyboardInterrupt("remote helper interrupted by SIGTERM")
-
-
-def _sigterm_interrupts[**P, R](func: Callable[P, R]) -> Callable[P, R]:
-    """Make SIGTERM raise KeyboardInterrupt while ``func`` runs.
-
-    Python's default SIGTERM action ends the process without running any
-    ``finally``, so ssh, in a session of its own, would be left behind.
-    The same few lines as in :func:`irsync.rsync_runner.run_real_sync`
-    (AD-16): the handler is installed only on the main thread, the only
-    one ``signal.signal`` works on, and the previous one is put back
-    however ``func`` is left.
-
-    Args:
-        func: The function to run with the handler installed.
-
-    Returns:
-        ``func``, wrapped.
-    """
-
-    @functools.wraps(func)
-    def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
-        installed = False
-        previous = None
-        if threading.current_thread() is threading.main_thread():
-            try:
-                previous = signal.signal(signal.SIGTERM, _sigterm_to_keyboardinterrupt)
-                installed = True
-            except (ValueError, OSError):
-                installed = False
-        try:
-            return func(*args, **kwargs)
-        finally:
-            if installed:
-                with contextlib.suppress(Exception):
-                    signal.signal(signal.SIGTERM, previous)
-
-    return wrapper
-
-
-@_sigterm_interrupts
+@termination_interrupts("remote helper")
 def call(
     command: Sequence[str],
     request: bytes,
@@ -370,8 +325,9 @@ def call(
 
     ssh is started in its own session, as rsync is (AD-16), and is ended
     with everything it started whenever this function is left, however it
-    is left, SIGTERM included: while this function runs, SIGTERM raises
-    KeyboardInterrupt. A process in its own session has no terminal, so ssh cannot
+    is left, SIGTERM and SIGHUP included: while this function runs, each
+    raises KeyboardInterrupt (:func:`~irsync.interrupts.termination_interrupts`).
+    A process in its own session has no terminal, so ssh cannot
     ask for a passphrase or password there; rsync's ssh in a real run is in
     the same position.
 
@@ -397,6 +353,12 @@ def call(
         NotUnderstood: If what came back breaks the grammar, such as text
             a remote shell prints at login.
     """
+    # Built before ssh is started: nothing may fail, or be interrupted,
+    # between the start and the try whose finally ends ssh.
+    data = program() + request
+    wrote = bytearray()
+    threads: list[threading.Thread] = []
+    got_a_line = False
     try:
         proc = subprocess.Popen(  # noqa: S603 — an argument list built here, no shell
             list(command),
@@ -407,19 +369,17 @@ def call(
         )
     except OSError as e:
         raise Unreachable(host, f"cannot start ssh: {e.strerror}") from e
-    if proc.stdin is None or proc.stdout is None or proc.stderr is None:
-        raise RuntimeError("ssh was started without its pipes")
-    wrote = bytearray()
-    threads = [
-        threading.Thread(
-            target=_feed, args=(proc.stdin, program() + request), daemon=True
-        ),
-        threading.Thread(target=_keep_tail, args=(proc.stderr, wrote), daemon=True),
-    ]
-    got_a_line = False
     try:
-        for thread in threads:
-            thread.start()
+        if proc.stdin is None or proc.stdout is None or proc.stderr is None:
+            raise RuntimeError("ssh was started without its pipes")
+        feeder = threading.Thread(target=_feed, args=(proc.stdin, data), daemon=True)
+        feeder.start()
+        threads.append(feeder)
+        drainer = threading.Thread(
+            target=_keep_tail, args=(proc.stderr, wrote), daemon=True
+        )
+        drainer.start()
+        threads.append(drainer)
         try:
             line = _read_line(proc.stdout)
             got_a_line = True
@@ -448,7 +408,7 @@ def call(
             status: int | None = proc.wait(timeout=_EXIT_WAIT)
         except subprocess.TimeoutExpired:
             status = None
-        threads[1].join(timeout=5)
+        drainer.join(timeout=5)
         said = _last_line(bytes(wrote))
         if status == 255:
             raise Unreachable(host, said or "exit status 255")
@@ -462,6 +422,12 @@ def call(
         _stop(proc)
         for thread in threads:
             thread.join(timeout=5)
-        for stream in (proc.stdout, proc.stderr):
-            with contextlib.suppress(OSError, ValueError):
-                stream.close()
+        streams = [proc.stdout, proc.stderr]
+        if not threads:
+            # The feeder, the first thread, closes ssh's input when it is
+            # done; with no thread started, that is still to do.
+            streams.append(proc.stdin)
+        for stream in streams:
+            if stream is not None:
+                with contextlib.suppress(OSError, ValueError):
+                    stream.close()

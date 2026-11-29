@@ -1,14 +1,21 @@
+import contextlib
 import io
 import os
 import re
+import signal
 import subprocess
+import sys
+import time
 from pathlib import Path
 
 import pytest
 
+from irsync import rsync_runner
 from irsync.options import Options
 from irsync.rsync_runner import build_rsync_command, exclude_matcher, run_real_sync
 from irsync.snapshot import snapshot_tree
+
+from .conftest import alive, end_group, pid_when_up, waiting_stand_in
 
 
 class TestBuildRsyncCommand:
@@ -427,3 +434,39 @@ class TestRunRealSyncIsolation:
             "interrupted, so it can't continue writing to dest after the "
             "parent has aborted"
         )
+
+    @pytest.mark.parametrize(
+        "signum", [signal.SIGTERM, signal.SIGHUP], ids=["SIGTERM", "SIGHUP"]
+    )
+    def test_a_signal_that_ends_irsync_ends_rsync(self, tmp_path, signum):
+        # Behavior: irsync is sent SIGTERM, or SIGHUP as a closed terminal
+        # sends it, during a real run; once irsync has exited, rsync is gone
+        # too (AD-16).
+        # Bug caught: Python's default action for the signal ends irsync
+        # without running the clean-up, and rsync, in a session of its own,
+        # never gets the signal: it goes on writing to the backup with no
+        # irsync to record the snapshot, and can race the next run.
+        # Expected values: the stand-in would wait 60 s by itself; it must
+        # be gone within 5 s of irsync's exit. Real processes, no fakes.
+        pidfile = tmp_path / "pid"
+        src = str(Path(rsync_runner.__file__).parents[1])
+        script = (
+            "import sys\n"
+            f"sys.path.insert(0, {src!r})\n"
+            "from irsync.rsync_runner import run_real_sync\n"
+            f"run_real_sync({waiting_stand_in(pidfile)!r})\n"
+        )
+        irsync = subprocess.Popen([sys.executable, "-I", "-c", script])
+        try:
+            pid = pid_when_up(pidfile)
+            irsync.send_signal(signum)
+            irsync.wait(timeout=20)
+            deadline = time.monotonic() + 5
+            while alive(pid) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert not alive(pid), "rsync outlived irsync"
+        finally:
+            irsync.kill()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                irsync.wait(timeout=5)
+            end_group(pidfile)

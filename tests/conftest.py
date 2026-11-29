@@ -1,10 +1,13 @@
 """Shared fixtures: random trees, options builders, etc."""
 
 import argparse
+import contextlib
 import os
 import random
+import signal
 import subprocess
 import sys
+import time
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -201,6 +204,48 @@ def tree_signature(root: Path) -> dict[str, tuple[int, bytes]]:
 
 def inode_for(path: Path) -> int:
     return path.stat().st_ino
+
+
+def waiting_stand_in(pidfile: Path) -> list[str]:
+    """Return a stand-in for ssh or rsync that writes its pid to ``pidfile``, then waits a minute."""
+    return [
+        sys.executable,
+        "-c",
+        "import os, time\n"
+        f"with open({f'{pidfile}.tmp'!r}, 'w') as f:\n"
+        "    f.write(str(os.getpid()))\n"
+        f"os.replace({f'{pidfile}.tmp'!r}, {str(pidfile)!r})\n"
+        "time.sleep(60)\n",
+    ]
+
+
+def pid_when_up(pidfile: Path, within: float = 10.0) -> int:
+    """Return the pid ``pidfile`` holds once it exists; fail after ``within`` s."""
+    deadline = time.monotonic() + within
+    while not pidfile.exists():
+        if time.monotonic() > deadline:
+            raise AssertionError("the stand-in never started")
+        time.sleep(0.02)
+    return int(pidfile.read_text())
+
+
+def alive(pid: int) -> bool:
+    """Tell whether ``pid`` is a running process (a zombie counts as gone)."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    with contextlib.suppress(OSError):
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        return stat.rsplit(")", 1)[1].split()[0] != "Z"
+    return True
+
+
+def end_group(pidfile: Path) -> None:
+    """Kill the stand-in's process group, if it ever started; for clean-up only."""
+    if pidfile.exists():
+        with contextlib.suppress(OSError, ValueError):
+            os.killpg(int(pidfile.read_text()), signal.SIGKILL)
 
 
 _STAND_IN_SSH = """#!/bin/sh

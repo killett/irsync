@@ -333,6 +333,7 @@ src/irsync/
   remote.py         # the remote command, what is sent to it, and the reply grammar
   destination.py    # Destination, LocalDestination, RemoteDestination
   baseline.py       # what a baseline may claim about the backup under excluded names
+  interrupts.py     # SIGTERM and SIGHUP as interrupts, so a running rsync or ssh is ended
   rsync_runner.py   # build_rsync_command, run_dry_run, run_real_sync
   options.py        # Options dataclass, drivecfg-backed resolve_endpoints/resolve_source
   backup.py         # the orchestrator: snapshot → diff → replay → rsync → persist

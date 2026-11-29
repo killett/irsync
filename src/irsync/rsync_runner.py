@@ -11,10 +11,10 @@ import re
 import signal
 import subprocess  # noqa: S404 — invoking rsync is the whole point of this module
 import sys
-import threading
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
+from irsync.interrupts import termination_interrupts
 from irsync.snapshot import (
     LOCKFILE_NAME,
     SNAPSHOT_FILENAME,
@@ -182,9 +182,10 @@ def run_real_sync(cmd: list[str]) -> int:
     The child runs in its own session (``start_new_session=True``) so a
     parent SIGKILL doesn't leave it as an orphan that races subsequent
     irsync runs against the same destination (7th-NEW-H2). On any
-    exception leaving this function — KeyboardInterrupt, the parent's
-    own SIGTERM after Python's default handler, etc. — the child is
-    terminated before the exception propagates, so it can't continue
+    exception leaving this function — KeyboardInterrupt, which SIGTERM
+    and SIGHUP also raise while rsync runs
+    (:func:`~irsync.interrupts.termination_interrupts`), etc. — the child
+    is terminated before the exception propagates, so it can't continue
     writing to dest after we've aborted.
 
     Args:
@@ -209,28 +210,11 @@ def run_real_sync(cmd: list[str]) -> int:
     # 8th-NEW-H3: Python's default SIGTERM handler kills the process
     # without raising, so the BaseException cleanup below would never
     # fire on cron-timeout / systemctl stop and rsync would orphan
-    # exactly as it did before 7th-NEW-H2. Install a handler that
-    # raises KeyboardInterrupt — this piggybacks on the existing
-    # cleanup path. signal.signal must be called from the main thread,
-    # so skip on non-main threads (no test runs there) rather than
-    # crash. Always restore the previous handler on exit.
-    def _sigterm_to_keyboardinterrupt(_signum: int, _frame: object) -> None:
-        raise KeyboardInterrupt("rsync run interrupted by SIGTERM")
-
-    on_main_thread = threading.current_thread() is threading.main_thread()
-    previous_sigterm: object = None
-    sigterm_installed = False
-    if on_main_thread:
-        try:
-            previous_sigterm = signal.signal(
-                signal.SIGTERM, _sigterm_to_keyboardinterrupt
-            )
-            sigterm_installed = True
-        except (ValueError, OSError):
-            # Off-main-thread / restricted env: leave the default in place.
-            sigterm_installed = False
-
-    try:
+    # exactly as it did before 7th-NEW-H2. While rsync runs, SIGTERM
+    # raises KeyboardInterrupt instead, which piggybacks on the existing
+    # cleanup path, and so does SIGHUP, which a closed terminal sends
+    # (unless it is ignored, as under nohup).
+    with termination_interrupts("rsync run"):
         try:
             for line in proc.stderr:
                 sys.stderr.write(line)
@@ -269,10 +253,6 @@ def run_real_sync(cmd: list[str]) -> int:
             if proc.stderr is not None:
                 with contextlib.suppress(Exception):
                     proc.stderr.close()
-    finally:
-        if sigterm_installed:
-            with contextlib.suppress(Exception):
-                signal.signal(signal.SIGTERM, previous_sigterm)  # type: ignore[arg-type]
     elapsed = dt.datetime.now() - started
     if ret != 0:
         logging.error(
