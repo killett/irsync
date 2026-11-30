@@ -2,9 +2,10 @@
 
 Date: 2026-11-28
 Status: approved by the owner (2026-11-28) and implemented the same day on
-branch `hardening-0.3.1`; bounded work, no plan document. Not merged and not
-released: see "Verified after implementation" and "Amended while
-implementing" at the end.
+branch `hardening-0.3.1`; bounded work, no plan document. Merged into `main`
+on 2026-11-30, and every entry of "Amended while implementing" confirmed by
+the owner the same day; released as 0.3.1. See "Verified after
+implementation" at the end.
 
 ## What this is
 
@@ -161,8 +162,8 @@ only when the owner says so.
 
 ## Amended while implementing
 
-Each entry is a place where what was done differs from the text above, for
-the owner to confirm or reverse.
+Each entry is a place where what was done differs from the text above. The
+owner confirmed all of them on 2026-11-30.
 
 - **Change 1 needed a second line in `pixi.toml`.** conda-forge's rsync 3.5
   builds for macOS declare `__osx >=13.3`, and pixi assumes macOS 13.0 unless
